@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0](https://github.com/bbmumford/plutus/compare/v0.1.0...v0.2.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* Plutus.createAccount has one form
+* remove the per-chain EVM adapter aliases and their constructors
+
+### Code Refactoring
+
+* Plutus.createAccount has one form ([2b58465](https://github.com/bbmumford/plutus/commit/2b58465c3c77133ebdb248548532fadd19e869ab))
+* remove the per-chain EVM adapter aliases and their constructors ([77ad668](https://github.com/bbmumford/plutus/commit/77ad668aef532249d0aba67c2cdddcfde5c50d80))
+
 ## [0.1.0](https://github.com/bbmumford/plutus/compare/v0.0.1...v0.1.0) (2026-11-28)
 
 
