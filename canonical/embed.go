@@ -70,14 +70,4 @@ func init() {
 	MaintainerPubKeyHash = pkHash[:]
 
 	MaintainerBTCAddress = parseMaintainerBTCAddr(embeddedMaintainerBTCAddr)
-
-	// Populate the per-chain PRC map from the single CREATE2 address.
-	// All supported EVM chains resolve to the same deterministic address via
-	// the Safe Singleton Factory. Callers that still dispatch on chainID read
-	// from the map; everyone else should use CanonicalPRCAddress directly.
-	if CanonicalPRCAddress != "" {
-		for chainID := range PRC {
-			PRC[chainID] = CanonicalPRCAddress
-		}
-	}
 }

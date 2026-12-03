@@ -24,7 +24,7 @@ type savedTrustChain struct {
 	deps  map[string][]byte
 	cps   map[string]string
 	mhash []byte
-	prc   map[string]string
+	prc   string
 }
 
 func snapshot() *savedTrustChain {
@@ -34,16 +34,13 @@ func snapshot() *savedTrustChain {
 		deps:  make(map[string][]byte),
 		cps:   make(map[string]string),
 		mhash: append([]byte(nil), MaintainerPubKeyHash...),
-		prc:   make(map[string]string),
+		prc:   canonicalPRC,
 	}
 	for k, v := range TrustChain.PRCDeployments {
 		s.deps[k] = append([]byte(nil), v...)
 	}
 	for k, v := range TrustChain.Checkpoints {
 		s.cps[k] = v
-	}
-	for k, v := range PRC {
-		s.prc[k] = v
 	}
 	return s
 }
@@ -54,17 +51,15 @@ func (s *savedTrustChain) restore() {
 	TrustChain.PRCDeployments = s.deps
 	TrustChain.Checkpoints = s.cps
 	MaintainerPubKeyHash = s.mhash
-	// Reset PRC map keys in case tests changed them.
-	for k := range PRC {
-		delete(PRC, k)
-	}
-	for k, v := range s.prc {
-		PRC[k] = v
-	}
+	canonicalPRC = s.prc
 	// Trust chain inputs just changed — drop the cached VerifyTrustChain
 	// result so the next caller re-runs the verification.
 	resetTrustChainCache()
 }
+
+// setCanonicalPRC stands addr in for the canonical PRC address, as a ceremony
+// that fixed CanonicalPRCAddress at addr would. snapshot's restore undoes it.
+func setCanonicalPRC(addr string) { canonicalPRC = addr }
 
 // installTestChain sets up a valid trust chain for testing and returns the
 // platform private key so tests can sign adapters, etc.
@@ -147,19 +142,24 @@ func BenchmarkVerifyTrustChain_Uncached(b *testing.B) {
 	}
 }
 
-func TestIsCanonicalPRC(t *testing.T) {
+func TestIsCanonicalPRCAddress_ChainAndAddress(t *testing.T) {
 	saved := snapshot()
 	defer saved.restore()
 
-	PRC["ethereum"] = "0xABCD"
-	if !IsCanonicalPRC("ethereum", "0xabcd") {
-		t.Error("case-insensitive match should succeed")
+	setCanonicalPRC("0xABCD")
+	for _, chain := range prcChains {
+		if !IsCanonicalPRCAddress(chain, "0xabcd") {
+			t.Errorf("%s: case-insensitive match should succeed", chain)
+		}
 	}
-	if IsCanonicalPRC("ethereum", "0xdead") {
+	if IsCanonicalPRCAddress("ethereum", "0xdead") {
 		t.Error("wrong address should not be canonical")
 	}
-	if IsCanonicalPRC("unknown-chain", "0xabcd") {
-		t.Error("unknown chain should not be canonical")
+	if IsCanonicalPRCAddress("unknown-chain", "0xabcd") {
+		t.Error("the canonical address on a chain the PRC is not deployed on should not be canonical")
+	}
+	if IsCanonicalPRCAddress("", "0xabcd") {
+		t.Error("an empty chain ID should not be canonical")
 	}
 }
 
@@ -323,7 +323,7 @@ func installDeploymentCert(t *testing.T, platformPriv ed25519.PrivateKey, chainI
 	}
 	b, _ := json.Marshal(dep)
 	TrustChain.PRCDeployments[chainID] = b
-	PRC[chainID] = prcAddr
+	setCanonicalPRC(prcAddr)
 }
 
 func TestVerifyAdapterTrust_OK(t *testing.T) {
@@ -465,23 +465,26 @@ func TestIsCanonicalPRCAddress(t *testing.T) {
 	// CanonicalPRCAddress is a compile-time const; when unset (pre-ceremony)
 	// the predicate must return false for every input.
 	if CanonicalPRCAddress == "" {
-		if IsCanonicalPRCAddress("0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7") {
+		if IsCanonicalPRCAddress("ethereum", "0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7") {
 			t.Fatal("IsCanonicalPRCAddress must return false when CanonicalPRCAddress is empty")
 		}
-		if IsCanonicalPRCAddress("") {
+		if IsCanonicalPRCAddress("ethereum", "") {
 			t.Fatal("IsCanonicalPRCAddress must return false for empty input when unset")
 		}
 		return
 	}
 	// Once populated, must be case-insensitive and reject non-matches.
-	if !IsCanonicalPRCAddress(strings.ToUpper(CanonicalPRCAddress)) {
+	if !IsCanonicalPRCAddress("ethereum", strings.ToUpper(CanonicalPRCAddress)) {
 		t.Error("case-insensitive uppercase compare should match")
 	}
-	if !IsCanonicalPRCAddress(strings.ToLower(CanonicalPRCAddress)) {
+	if !IsCanonicalPRCAddress("ethereum", strings.ToLower(CanonicalPRCAddress)) {
 		t.Error("case-insensitive lowercase compare should match")
 	}
-	if IsCanonicalPRCAddress("0xdeadbeef") {
+	if IsCanonicalPRCAddress("ethereum", "0xdeadbeef") {
 		t.Error("wrong address must not match canonical")
+	}
+	if IsCanonicalPRCAddress("unknown-chain", CanonicalPRCAddress) {
+		t.Error("a chain the PRC is not deployed on must not match canonical")
 	}
 }
 

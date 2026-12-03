@@ -51,8 +51,9 @@ func TestSignSettlement_BelowPRCMinimum(t *testing.T) {
 		MaintainerPubKeyHash: make([]byte, 32),
 	}
 	raw, _ := EncodePRCData(prcData)
-	// NOTE: a full PRCResolver would call canonical.IsCanonicalPRC which
-	// requires the chain to be in the PRC map. For this test we exercise
+	// NOTE: a full PRCResolver would call canonical.IsCanonicalPRCAddress,
+	// which refuses every address until the ceremony fixes the canonical one
+	// and any chain the PRC is not deployed on. For this test we exercise
 	// verifyFeesAgainstPRC directly rather than the cached resolver.
 	s := NewSigner(priv, nil)
 	_ = s

@@ -112,7 +112,7 @@ type EVMPayoutBuilderConfig struct {
 	// PRCAddress is optional. When set and non-empty, BuildWindowedBatchPayout
 	// encodes a call to PRC.distributeWindow on this address; otherwise it
 	// falls back to the Multicall3 path. Production wiring pulls the value
-	// from canonical.CanonicalPRCAddress or canonical.PRC[chainID].
+	// from canonical.CanonicalPRCAddress.
 	PRCAddress   string
 	TokenAddress string // required when IsERC20 is true
 	IsERC20      bool

@@ -103,7 +103,7 @@ func (r *PRCResolver) Resolve(chainID string) (*PRCData, error) {
 	// Verify the PRC address is canonical (anti-fork protection).
 	// Even if someone configures a custom PRC address, the wallet refuses to
 	// use it unless it matches the hardcoded canonical deployment.
-	if !canonical.IsCanonicalPRC(chainID, addr) {
+	if !canonical.IsCanonicalPRCAddress(chainID, addr) {
 		return nil, fmt.Errorf("plutus/wallet: PRC address %s for chain %q does not match canonical deployment", addr, chainID)
 	}
 

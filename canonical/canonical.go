@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -68,20 +69,20 @@ func PlutusPRCSalt() [32]byte {
 // as a lowercase-or-checksum hex string (e.g. "0x...").
 const CanonicalPRCAddress = ""
 
-// PRC contains the hardcoded Protocol Registry Contract addresses keyed by
-// chain ID. Retained as a compatibility layer for callers that still dispatch
-// on chainID; every entry is populated from CanonicalPRCAddress by init() in
-// embed.go once the ceremony address has been fixed.
+// prcChains are the EVM chain IDs the canonical PRC is deployed on, in sorted
+// order. IsCanonicalPRCAddress refuses any other chain ID, and
+// ProtocolFingerprint hashes each of them in this order.
+var prcChains = []string{"arbitrum", "bsc", "ethereum", "polygon"}
+
+// canonicalPRC is the address IsCanonicalPRCAddress and ProtocolFingerprint
+// read: CanonicalPRCAddress. It is a variable because this package's tests
+// stand a ceremony's address in for the constant, which is empty until the
+// ceremony fixes it.
 //
-// Any fork that changes these addresses will break adapter signature
+// Any fork that changes the address will break adapter signature
 // verification (adapters reference the canonical PRC address hash).
 // Wallets refuse to load adapters that don't match the canonical PRC.
-var PRC = map[string]string{
-	"polygon":  "", // populated from CanonicalPRCAddress
-	"ethereum": "", // populated from CanonicalPRCAddress
-	"arbitrum": "", // populated from CanonicalPRCAddress
-	"bsc":      "", // populated from CanonicalPRCAddress
-}
+var canonicalPRC = CanonicalPRCAddress
 
 // MaintainerPubKeyHash is the SHA-256 hash of the Plutus maintainer's Ed25519
 // Platform Key. Populated by init() in embed.go from keys/platform-key.pub
@@ -139,29 +140,16 @@ var TrustChain = struct {
 	Checkpoints:    map[string]string{},
 }
 
-// IsCanonicalPRC returns true if the given PRC address matches the canonical
-// deployment for the given chain. Retained for backward compatibility;
-// prefer IsCanonicalPRCAddress which is chain-independent now that the PRC
-// lives at the same CREATE2 address on every EVM chain.
-func IsCanonicalPRC(chainID, prcAddress string) bool {
-	addr, ok := PRC[chainID]
-	if !ok {
+// IsCanonicalPRCAddress reports whether prcAddress is the canonical PRC on
+// chainID: the chain is one the PRC is deployed on (prcChains) and the address
+// equals the canonical CREATE2 address, compared case-insensitively. It refuses
+// a chain ID outside prcChains whatever the address, and every address while
+// the canonical address is not yet set (pre-ceremony builds).
+func IsCanonicalPRCAddress(chainID, prcAddress string) bool {
+	if canonicalPRC == "" || !slices.Contains(prcChains, chainID) {
 		return false
 	}
-	if addr == "" {
-		return false
-	}
-	return strings.EqualFold(addr, prcAddress)
-}
-
-// IsCanonicalPRCAddress returns true if the given address equals the canonical
-// CREATE2 PRC address. Comparison is case-insensitive. Returns false if the
-// canonical address has not yet been populated (pre-ceremony builds).
-func IsCanonicalPRCAddress(prcAddress string) bool {
-	if CanonicalPRCAddress == "" {
-		return false
-	}
-	return strings.EqualFold(CanonicalPRCAddress, prcAddress)
+	return strings.EqualFold(canonicalPRC, prcAddress)
 }
 
 // keccak256 returns the Keccak-256 (Ethereum-style, NOT SHA3-256) digest of
@@ -300,11 +288,10 @@ func verifyTrustChainUncached() error {
 			}
 		}
 
-		// 5. Verify the PRC address in the cert matches the canonical PRC map.
-		if canonicalAddr, ok := PRC[chainID]; ok {
-			if !strings.EqualFold(deployCert.PRCAddress, canonicalAddr) {
-				return fmt.Errorf("canonical: PRC deployment cert address %s for chain %s does not match canonical %s", deployCert.PRCAddress, chainID, canonicalAddr)
-			}
+		// 5. The certified address must be the canonical PRC on a chain it is
+		// deployed on; a certificate for any other chain is refused.
+		if !IsCanonicalPRCAddress(chainID, deployCert.PRCAddress) {
+			return fmt.Errorf("canonical: PRC deployment cert address %s for chain %s is not the canonical PRC", deployCert.PRCAddress, chainID)
 		}
 	}
 
@@ -471,7 +458,7 @@ var (
 // ProtocolFingerprint computes a unique fingerprint for this Plutus deployment.
 // It combines:
 //   - Protocol version string
-//   - Canonical PRC addresses (sorted by chain ID)
+//   - The canonical PRC address on each chain it is deployed on (sorted by chain ID)
 //   - Maintainer public key hash
 //   - Offline Root public key
 //   - Platform certificate bytes
@@ -490,10 +477,11 @@ func ProtocolFingerprint() string {
 		h := sha256.New()
 		h.Write([]byte(ProtocolVersion))
 
-		// Include canonical PRC addresses sorted by chain ID for determinism.
-		for _, chainID := range sortedMapKeys(PRC) {
+		// Include the canonical PRC address on each chain it is deployed on,
+		// in prcChains' sorted order for determinism.
+		for _, chainID := range prcChains {
 			h.Write([]byte(chainID))
-			h.Write([]byte(PRC[chainID]))
+			h.Write([]byte(canonicalPRC))
 		}
 
 		// Include the maintainer public key hash.

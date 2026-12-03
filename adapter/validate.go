@@ -162,7 +162,7 @@ func validateAdapterUncached(desc *AdapterDescriptor, prcPubKeyHash []byte) erro
 	}
 
 	// 5. Verify adapter references canonical PRC (anti-fork protection).
-	if !canonical.IsCanonicalPRC(desc.ChainID, desc.PRCAddress) {
+	if !canonical.IsCanonicalPRCAddress(desc.ChainID, desc.PRCAddress) {
 		return fmt.Errorf("plutus/adapter: PRC address %s does not match canonical for chain %s", desc.PRCAddress, desc.ChainID)
 	}
 
