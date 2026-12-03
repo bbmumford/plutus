@@ -18,14 +18,6 @@ const (
 	ServiceProvBPSCap   = 200  // 2%
 	ArbitratorBPSCap    = 300  // 3%
 	CombinedBPSCap      = 1000 // 10%
-
-	// Unexported aliases for backwards-compat within this package.
-	bpsBase           = BPSBase
-	maxMaintainerBPS  = MaintainerFeeBPSCap
-	maxWitnessBPS     = WitnessBPSCap
-	maxServiceProvBPS = ServiceProvBPSCap
-	maxArbitratorBPS  = ArbitratorBPSCap
-	maxCombinedBPS    = CombinedBPSCap
 )
 
 // FeeCalculator performs deterministic fee calculations using big.Int BPS math.
@@ -62,17 +54,17 @@ func (c *FeeCalculator) CalculateWithWitnesses(amount *big.Int, opts adapter.Fee
 	}
 
 	// Validate hard caps.
-	if opts.MaintainerBPS > maxMaintainerBPS {
-		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: maintainer BPS %d exceeds cap %d", opts.MaintainerBPS, maxMaintainerBPS)
+	if opts.MaintainerBPS > MaintainerFeeBPSCap {
+		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: maintainer BPS %d exceeds cap %d", opts.MaintainerBPS, MaintainerFeeBPSCap)
 	}
-	if opts.HasWitness && opts.WitnessBPS > maxWitnessBPS {
-		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: witness BPS %d exceeds cap %d", opts.WitnessBPS, maxWitnessBPS)
+	if opts.HasWitness && opts.WitnessBPS > WitnessBPSCap {
+		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: witness BPS %d exceeds cap %d", opts.WitnessBPS, WitnessBPSCap)
 	}
-	if opts.HasServiceProvider && opts.ServiceProviderBPS > maxServiceProvBPS {
-		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: service provider BPS %d exceeds cap %d", opts.ServiceProviderBPS, maxServiceProvBPS)
+	if opts.HasServiceProvider && opts.ServiceProviderBPS > ServiceProvBPSCap {
+		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: service provider BPS %d exceeds cap %d", opts.ServiceProviderBPS, ServiceProvBPSCap)
 	}
-	if opts.HasDispute && opts.ArbitratorBPS > maxArbitratorBPS {
-		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: arbitrator BPS %d exceeds cap %d", opts.ArbitratorBPS, maxArbitratorBPS)
+	if opts.HasDispute && opts.ArbitratorBPS > ArbitratorBPSCap {
+		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: arbitrator BPS %d exceeds cap %d", opts.ArbitratorBPS, ArbitratorBPSCap)
 	}
 
 	// Validate combined cap.
@@ -86,12 +78,12 @@ func (c *FeeCalculator) CalculateWithWitnesses(amount *big.Int, opts adapter.Fee
 	if opts.HasDispute {
 		combinedBPS += opts.ArbitratorBPS
 	}
-	if combinedBPS > maxCombinedBPS {
-		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: combined BPS %d exceeds cap %d", combinedBPS, maxCombinedBPS)
+	if combinedBPS > CombinedBPSCap {
+		return adapter.FeeBreakdown{}, fmt.Errorf("plutus/settle: combined BPS %d exceeds cap %d", combinedBPS, CombinedBPSCap)
 	}
 
 	base := new(big.Int).Set(amount)
-	bps := big.NewInt(bpsBase)
+	bps := big.NewInt(BPSBase)
 
 	// Calculate each fee: floor(amount * feeBPS / 10000).
 	maintainerFee := bpsMul(base, opts.MaintainerBPS, bps)
