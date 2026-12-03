@@ -755,9 +755,9 @@ type envelopeWire struct {
 //
 // Implementation uses encoding/json + json.Number so the big.Int fields
 // (Value, GasPrice) and the uint64 fields (GasLimit, EVMChainID, Nonce)
-// survive the parse without precision loss. The previous implementation was
-// a hand-rolled substring hunter that silently mis-parsed fields whose
-// values happened to contain the target key as a substring.
+// survive the parse without precision loss, and a value that contains a key
+// as a substring is never read as that key. NonceSet is read only from the
+// envelope's nonceSet field, which Marshal writes beside every nonce.
 func UnmarshalEVMBatchEnvelope(raw []byte) (EVMBatchEnvelope, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -812,10 +812,6 @@ func UnmarshalEVMBatchEnvelope(raw []byte) (EVMBatchEnvelope, error) {
 			return env, fmt.Errorf("evm/payout_builder: invalid nonce %q: %w", w.Nonce, err)
 		}
 		env.Nonce = n
-		// A populated "nonce" field means NonceSet=true even if the
-		// marshaller didn't emit the redundant nonceSet:true line (older
-		// writers may not have).
-		env.NonceSet = true
 	}
 	if w.GasPrice != "" {
 		hexStr := strings.TrimPrefix(strings.TrimPrefix(w.GasPrice, "0x"), "0X")
