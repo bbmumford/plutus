@@ -1067,18 +1067,13 @@ func (b *jsBridge) getAccounts(this js.Value, args []js.Value) interface{} {
 	})
 }
 
-// getAccountsBridgeCreateAccount creates a new BIP44 account on the given chain
-// for the default unlocked wallet. Arg: chain short-code (e.g. "ETH").
-// Plutus.createAccountDefault(chain) -> Promise<account view>
-//
-// NOTE: this is registered as "createAccount" on the JS side via main.go in
-// addition to the existing handle-taking createAccount; the JS dispatcher
-// differentiates by arg shape (one string arg = marketplace flow, three args
-// = the handle-taking flow).
+// createAccountDefault creates a new BIP44 account on the given chain for the
+// default unlocked wallet. Arg: chain short-code (e.g. "ETH").
+// Plutus.createAccountOnChain(chain) -> Promise<account view>
 func (b *jsBridge) createAccountDefault(this js.Value, args []js.Value) interface{} {
 	return promiseWrapper(func() (interface{}, error) {
 		if len(args) < 1 || args[0].IsNull() || args[0].IsUndefined() {
-			return nil, fmt.Errorf("createAccount: requires chain")
+			return nil, fmt.Errorf("createAccountOnChain: requires chain")
 		}
 		chainShort := args[0].String()
 		chainID := normalizeChainID(chainShort)
@@ -1105,7 +1100,7 @@ func (b *jsBridge) createAccountDefault(this js.Value, args []js.Value) interfac
 		chainKey, err := wallet.DeriveChainKey(ws.seed, coinType, idx)
 		if err != nil {
 			b.mu.Unlock()
-			return nil, fmt.Errorf("createAccount: %w", err)
+			return nil, fmt.Errorf("createAccountOnChain: %w", err)
 		}
 
 		addr := wallet.ChainAddress(chainKey)
@@ -1133,7 +1128,7 @@ func (b *jsBridge) createAccountDefault(this js.Value, args []js.Value) interfac
 		}
 		data, err := json.Marshal(view)
 		if err != nil {
-			return nil, fmt.Errorf("createAccount: marshal: %w", err)
+			return nil, fmt.Errorf("createAccountOnChain: marshal: %w", err)
 		}
 		return string(data), nil
 	})

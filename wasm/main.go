@@ -26,22 +26,6 @@ func main() {
 
 	js.Global().Set("Plutus", plutus)
 
-	// Install a JS dispatcher shim so the marketplace-style single-arg call
-	// Plutus.createAccount("ETH") resolves to createAccountOnChain, while
-	// the three-arg createAccount(handle, chainID, name) flow keeps its
-	// handle-taking semantics. This is done in JS-land via a wrapper that
-	// inspects arguments.
-	shim := js.Global().Get("Function").New(
-		"plutus",
-		`var legacy = plutus.createAccount;
-		 var fresh  = plutus.createAccountOnChain;
-		 plutus.createAccount = function () {
-			if (arguments.length === 1) { return fresh.apply(null, arguments); }
-			return legacy.apply(null, arguments);
-		 };`,
-	)
-	shim.Invoke(plutus)
-
 	// Publish initial state synchronously at module load.
 	bridge.publishState()
 
