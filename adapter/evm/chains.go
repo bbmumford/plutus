@@ -170,8 +170,7 @@ func (c ChainSpec) Currency(symbol string) (TokenSpec, bool) {
 
 // EVMAdapter is the generic, spec-driven CurrencyAdapter. All chain-specific
 // behaviour is derived from the ChainSpec + TokenSpec; there is no per-chain
-// Go code. The named constructors (NewEthereumUSDCAdapter, NewPolygonUSDCAdapter,
-// etc.) remain as thin wrappers for backward compatibility and delegate here.
+// Go code.
 type EVMAdapter struct {
 	spec    ChainSpec
 	token   TokenSpec

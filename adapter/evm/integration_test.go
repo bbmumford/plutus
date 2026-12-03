@@ -773,60 +773,78 @@ func TestGasEstimator_SuggestWithEstimate(t *testing.T) {
 
 // --- Chain adapter constructor tests ---
 
-func TestNewEthereumUSDCAdapter(t *testing.T) {
+// specAdapter builds the generic adapter for one chain and token of the embedded chains.json, through
+// LoadChains, ChainByName, ChainSpec.Currency and NewEVMAdapterFromSpec, as a node composes one.
+func specAdapter(transport MeshTransport, chain, symbol, prcAddr string) (*EVMAdapter, error) {
+	chains, err := LoadChains("")
+	if err != nil {
+		return nil, err
+	}
+	spec, ok := ChainByName(chains, chain)
+	if !ok {
+		return nil, fmt.Errorf("chain %q not in chains.json", chain)
+	}
+	token, ok := spec.Currency(symbol)
+	if !ok {
+		return nil, fmt.Errorf("%s: currency %q not configured", chain, symbol)
+	}
+	return NewEVMAdapterFromSpec(transport, spec, token, prcAddr)
+}
+
+func TestSpecAdapterEthereumUSDC(t *testing.T) {
 	t.Parallel()
-	if _, err := NewEthereumUSDCAdapter(nil, "0xPRC"); err == nil {
+	if _, err := specAdapter(nil, "ethereum", "USDC", "0xPRC"); err == nil {
 		t.Error("nil transport: expected error from client creation")
 	}
 	ft := newFakeTransport()
-	if _, err := NewEthereumUSDCAdapter(ft, ""); err == nil {
+	if _, err := specAdapter(ft, "ethereum", "USDC", ""); err == nil {
 		t.Error("empty PRC: expected error")
 	}
-	a, err := NewEthereumUSDCAdapter(ft, "0xPRC")
+	a, err := specAdapter(ft, "ethereum", "USDC", "0xPRC")
 	if err != nil {
-		t.Fatalf("NewEthereumUSDCAdapter: %v", err)
+		t.Fatalf("specAdapter: %v", err)
 	}
 	if a.ChainID() != "ethereum" || a.Currency() != "USDC" || a.Symbol() != "USDC" {
 		t.Errorf("identity: got %s/%s/%s", a.ChainID(), a.Currency(), a.Symbol())
 	}
 }
 
-func TestNewPolygonUSDCAdapter(t *testing.T) {
+func TestSpecAdapterPolygonUSDC(t *testing.T) {
 	t.Parallel()
-	if _, err := NewPolygonUSDCAdapter(newFakeTransport(), ""); err == nil {
+	if _, err := specAdapter(newFakeTransport(), "polygon", "USDC", ""); err == nil {
 		t.Error("empty PRC should fail")
 	}
-	a, err := NewPolygonUSDCAdapter(newFakeTransport(), "0xPRC")
+	a, err := specAdapter(newFakeTransport(), "polygon", "USDC", "0xPRC")
 	if err != nil {
-		t.Fatalf("NewPolygonUSDCAdapter: %v", err)
+		t.Fatalf("specAdapter: %v", err)
 	}
 	if a.ChainID() != "polygon" {
 		t.Errorf("chainID: got %s, want polygon", a.ChainID())
 	}
 }
 
-func TestNewArbitrumUSDCAdapter(t *testing.T) {
+func TestSpecAdapterArbitrumUSDC(t *testing.T) {
 	t.Parallel()
-	if _, err := NewArbitrumUSDCAdapter(newFakeTransport(), ""); err == nil {
+	if _, err := specAdapter(newFakeTransport(), "arbitrum", "USDC", ""); err == nil {
 		t.Error("empty PRC should fail")
 	}
-	a, err := NewArbitrumUSDCAdapter(newFakeTransport(), "0xPRC")
+	a, err := specAdapter(newFakeTransport(), "arbitrum", "USDC", "0xPRC")
 	if err != nil {
-		t.Fatalf("NewArbitrumUSDCAdapter: %v", err)
+		t.Fatalf("specAdapter: %v", err)
 	}
 	if a.ChainID() != "arbitrum" {
 		t.Errorf("chainID: got %s, want arbitrum", a.ChainID())
 	}
 }
 
-func TestNewBSCBUSDAdapter(t *testing.T) {
+func TestSpecAdapterBSCBUSD(t *testing.T) {
 	t.Parallel()
-	if _, err := NewBSCBUSDAdapter(newFakeTransport(), ""); err == nil {
+	if _, err := specAdapter(newFakeTransport(), "bsc", "BUSD", ""); err == nil {
 		t.Error("empty PRC should fail")
 	}
-	a, err := NewBSCBUSDAdapter(newFakeTransport(), "0xPRC")
+	a, err := specAdapter(newFakeTransport(), "bsc", "BUSD", "0xPRC")
 	if err != nil {
-		t.Fatalf("NewBSCBUSDAdapter: %v", err)
+		t.Fatalf("specAdapter: %v", err)
 	}
 	if a.ChainID() != "bsc" {
 		t.Errorf("chainID: got %s", a.ChainID())
@@ -836,7 +854,7 @@ func TestNewBSCBUSDAdapter(t *testing.T) {
 func TestEthereumUSDCAdapter_LifecycleCalls(t *testing.T) {
 	t.Parallel()
 	ft := newFakeTransport()
-	a, _ := NewEthereumUSDCAdapter(ft, "0xPRC")
+	a, _ := specAdapter(ft, "ethereum", "USDC", "0xPRC")
 
 	if _, err := a.ConstructEscrow(adapter.EscrowParams{
 		Buyer: "0xB", Seller: "0xS", Amount: big.NewInt(1),
@@ -878,7 +896,7 @@ func TestEthereumUSDCAdapter_LifecycleCalls(t *testing.T) {
 func TestPolygonUSDCAdapter_LifecycleCalls(t *testing.T) {
 	t.Parallel()
 	ft := newFakeTransport()
-	a, _ := NewPolygonUSDCAdapter(ft, "0xPRC")
+	a, _ := specAdapter(ft, "polygon", "USDC", "0xPRC")
 	if _, err := a.ConstructEscrow(adapter.EscrowParams{Buyer: "0xB", Seller: "0xS", Amount: big.NewInt(1)}); err != nil {
 		t.Error(err)
 	}
@@ -915,7 +933,7 @@ func TestPolygonUSDCAdapter_LifecycleCalls(t *testing.T) {
 func TestArbitrumUSDCAdapter_LifecycleCalls(t *testing.T) {
 	t.Parallel()
 	ft := newFakeTransport()
-	a, _ := NewArbitrumUSDCAdapter(ft, "0xPRC")
+	a, _ := specAdapter(ft, "arbitrum", "USDC", "0xPRC")
 	if _, err := a.ConstructEscrow(adapter.EscrowParams{Buyer: "0xB", Seller: "0xS", Amount: big.NewInt(1)}); err != nil {
 		t.Error(err)
 	}
@@ -948,7 +966,7 @@ func TestArbitrumUSDCAdapter_LifecycleCalls(t *testing.T) {
 func TestBSCBUSDAdapter_LifecycleCalls(t *testing.T) {
 	t.Parallel()
 	ft := newFakeTransport()
-	a, _ := NewBSCBUSDAdapter(ft, "0xPRC")
+	a, _ := specAdapter(ft, "bsc", "BUSD", "0xPRC")
 	if _, err := a.ConstructEscrow(adapter.EscrowParams{Buyer: "0xB", Seller: "0xS", Amount: big.NewInt(1)}); err != nil {
 		t.Error(err)
 	}
@@ -982,7 +1000,7 @@ func TestBSCBUSDAdapter_LifecycleCalls(t *testing.T) {
 
 func TestCalculateFees_NonPositiveAmountRefused(t *testing.T) {
 	t.Parallel()
-	a, _ := NewPolygonUSDCAdapter(newFakeTransport(), "0xPRC")
+	a, _ := specAdapter(newFakeTransport(), "polygon", "USDC", "0xPRC")
 	for _, amount := range []*big.Int{nil, big.NewInt(0), big.NewInt(-1)} {
 		if _, err := a.CalculateFees(amount, adapter.FeeOptions{MaintainerBPS: 100}); err == nil {
 			t.Errorf("amount %v: a breakdown was answered, want a refusal", amount)
@@ -992,7 +1010,7 @@ func TestCalculateFees_NonPositiveAmountRefused(t *testing.T) {
 
 func TestCalculateFees_FullBreakdown(t *testing.T) {
 	t.Parallel()
-	a, _ := NewPolygonUSDCAdapter(newFakeTransport(), "0xPRC")
+	a, _ := specAdapter(newFakeTransport(), "polygon", "USDC", "0xPRC")
 	amount := big.NewInt(10_000)
 	fees, err := a.CalculateFees(amount, adapter.FeeOptions{
 		MaintainerBPS:      100, // 1%
@@ -1032,7 +1050,7 @@ func TestCalculateFees_FullBreakdown(t *testing.T) {
 // adapter never reports a breakdown whose parts exceed the amount.
 func TestCalculateFees_CapsRefused(t *testing.T) {
 	t.Parallel()
-	a, _ := NewPolygonUSDCAdapter(newFakeTransport(), "0xPRC")
+	a, _ := specAdapter(newFakeTransport(), "polygon", "USDC", "0xPRC")
 	for name, opts := range map[string]adapter.FeeOptions{
 		"maintainer over 500":  {MaintainerBPS: 501},
 		"witness over 100":     {HasWitness: true, WitnessBPS: 101},
