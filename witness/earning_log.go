@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -39,8 +38,7 @@ type EarningLog struct {
 
 // EarningLogEntry is the stored form of a single EarningRecord. Amount is kept
 // as a decimal string so we don't lose precision for values that overflow
-// int64 (common on EVM chains where fees are denominated in wei). Its JSON
-// form is the line format of the earnings.log journals NewEarningLog takes in.
+// int64 (common on EVM chains where fees are denominated in wei).
 type EarningLogEntry struct {
 	OrderID       string    `json:"orderId"`
 	ChainID       string    `json:"chainId"`
@@ -51,52 +49,34 @@ type EarningLogEntry struct {
 	SettledAt     time.Time `json:"settledAt"`
 }
 
-// earningsJournal is the JSON-lines journal an EarningLog kept in its
-// directory before the journal store; NewEarningLog takes it in once.
-const earningsJournal = "earnings.log"
-
 // NewEarningLog opens (or creates) the earning log in dir. The directory is
 // created if it does not exist, and reopening keeps every record written
-// before. An earnings.log journal already in dir is taken into the store once
-// and left on disk.
+// before.
 func NewEarningLog(dir string) (*EarningLog, error) {
-	return openEarningLog(dir, earningsJournal)
+	if dir == "" {
+		return nil, errors.New("witness/earning_log: dir is empty")
+	}
+	j, err := openJournal(context.Background(), dir)
+	if err != nil {
+		return nil, fmt.Errorf("witness/earning_log: %w", err)
+	}
+	return &EarningLog{dir: dir, journal: j}, nil
 }
 
 // OpenJournals opens dir's witness journal store once and returns the
-// earning log and the distribution store kept in it. The JSON-lines journals
-// a node kept under dir before the store (earnings/earnings.log and
-// distributions/distribution.log) are taken in once and left on disk. Close
-// both; the file closes with the second.
+// earning log and the distribution store kept in it. Close both; the file
+// closes with the second.
 func OpenJournals(dir string) (*EarningLog, *PersistentDistributionStore, error) {
-	el, err := openEarningLog(dir, filepath.Join("earnings", earningsJournal))
+	el, err := NewEarningLog(dir)
 	if err != nil {
 		return nil, nil, err
 	}
-	ds, err := openDistributionStore(dir, filepath.Join("distributions", distributionJournal))
+	ds, err := NewPersistentDistributionStore(dir)
 	if err != nil {
 		_ = el.Close() // the distribution store's error is the one returned
 		return nil, nil, err
 	}
 	return el, ds, nil
-}
-
-// openEarningLog opens the earning log in dir and takes in the earnings.log
-// journal at dir/legacy (legacy is relative to dir).
-func openEarningLog(dir, legacy string) (*EarningLog, error) {
-	if dir == "" {
-		return nil, errors.New("witness/earning_log: dir is empty")
-	}
-	ctx := context.Background()
-	j, err := openJournal(ctx, dir)
-	if err != nil {
-		return nil, fmt.Errorf("witness/earning_log: %w", err)
-	}
-	if err := j.importEarningsJournal(ctx, legacy, filepath.Join(dir, legacy)); err != nil {
-		_ = j.release() // the import's error is the one returned
-		return nil, fmt.Errorf("witness/earning_log: take in %s: %w", legacy, err)
-	}
-	return &EarningLog{dir: dir, journal: j}, nil
 }
 
 // Record flattens a FeeBreakdown for a single order into one EarningLogEntry

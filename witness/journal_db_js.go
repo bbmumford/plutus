@@ -45,11 +45,3 @@ func (*journalDB) distributionEntries(context.Context, func(distributionLogEntry
 func (*journalDB) insertDistribution(context.Context, distributionLogEntry) error {
 	return errNoJournalInBrowser
 }
-
-func (*journalDB) importEarningsJournal(context.Context, string, string) error {
-	return errNoJournalInBrowser
-}
-
-func (*journalDB) importDistributionJournal(context.Context, string, string) error {
-	return errNoJournalInBrowser
-}

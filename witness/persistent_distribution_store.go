@@ -54,10 +54,8 @@ type distributionBackend interface {
 }
 
 // distributionLogEntry is the stored form of one persisted round (a row's
-// entry, and a line of the distribution.log journals the store takes in). Keeping it
-// tagged and distinct from DistributionRoundResult lets us evolve the audit
-// schema independently of the public API — e.g. add a schemaVersion field or
-// separate per-receipt records — without breaking existing logs.
+// entry), tagged and distinct from DistributionRoundResult so the stored
+// audit form and the public API change independently.
 type distributionLogEntry struct {
 	SchemaVersion int                `json:"v"`
 	RoundID       string             `json:"roundId"`
@@ -97,36 +95,20 @@ type persistedSkipped struct {
 
 const distributionLogSchemaVersion = 1
 
-// distributionJournal is the JSON-lines journal a PersistentDistributionStore
-// kept in its directory before the journal store; it is taken in once.
-const distributionJournal = "distribution.log"
-
 // NewPersistentDistributionStore opens (or creates) a persistent store in
 // dir. The directory is created if it does not exist. On open the stored
 // rounds are replayed into an in-memory index so LoadRound matches the
-// in-memory implementation's latency. A distribution.log journal already in
-// dir is taken into the store once and left on disk.
+// in-memory implementation's latency.
 //
 // Production deployments should co-locate this directory with the SDK's
 // Config.DataDir — the SDK opens it there (OpenJournals) when DataDir is set.
 func NewPersistentDistributionStore(dir string) (*PersistentDistributionStore, error) {
-	return openDistributionStore(dir, distributionJournal)
-}
-
-// openDistributionStore opens the store in dir and takes in the
-// distribution.log journal at dir/legacy (legacy is relative to dir).
-func openDistributionStore(dir, legacy string) (*PersistentDistributionStore, error) {
 	if dir == "" {
 		return nil, errors.New("witness/persistent_distribution_store: dir is empty")
 	}
-	ctx := context.Background()
-	j, err := openJournal(ctx, dir)
+	j, err := openJournal(context.Background(), dir)
 	if err != nil {
 		return nil, fmt.Errorf("witness/persistent_distribution_store: %w", err)
-	}
-	if err := j.importDistributionJournal(ctx, legacy, filepath.Join(dir, legacy)); err != nil {
-		_ = j.release() // the import's error is the one returned
-		return nil, fmt.Errorf("witness/persistent_distribution_store: take in %s: %w", legacy, err)
 	}
 	return newPersistentDistributionStoreWithBackend(dir, filepath.Join(dir, journalFile), journalDistributionBackend{j: j})
 }

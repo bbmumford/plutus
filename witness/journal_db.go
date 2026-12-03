@@ -8,7 +8,6 @@
 package witness
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -35,8 +34,7 @@ const journalGeneration = 1
 // stamp. earnings holds one row per witness per settled order
 // (EarningLog.Record), indexed by settledAt for CollectEarnings' window reads;
 // distributionRounds holds one row per distribution round
-// (PersistentDistributionStore), keyed by its round ID; journalImports names
-// each JSON-lines journal the store has taken in, so none is taken in twice.
+// (PersistentDistributionStore), keyed by its round ID.
 var journalSchema = []string{
 	`CREATE TABLE earnings (
 		id INTEGER PRIMARY KEY,
@@ -52,10 +50,6 @@ var journalSchema = []string{
 	`CREATE TABLE distributionRounds (
 		roundId TEXT PRIMARY KEY,
 		entry TEXT NOT NULL
-	)`,
-	`CREATE TABLE journalImports (
-		source TEXT PRIMARY KEY,
-		entries INTEGER NOT NULL
 	)`,
 }
 
@@ -256,80 +250,4 @@ func (j *journalDB) insertDistribution(ctx context.Context, entry distributionLo
 	}
 	_, err = j.db.ExecContext(ctx, `INSERT INTO distributionRounds (roundId, entry) VALUES (?, ?)`, entry.RoundID, string(raw))
 	return err
-}
-
-// importJSONLines takes the JSON-lines journal at path (one JSON value per
-// line, as EarningLog and PersistentDistributionStore wrote before this store
-// existed) into the store once: put is called for every line inside one
-// transaction that also records source in journalImports, so a crash leaves
-// either every line or none, and a source already recorded is skipped. A
-// missing file is nothing to take in. The file itself is left where it is.
-func (j *journalDB) importJSONLines(ctx context.Context, source, path string, put func(tx *sql.Tx, line []byte) error) error {
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("open %q: %w", path, err)
-	}
-	// Opened only for reading: a close has nothing to flush.
-	defer func() { _ = f.Close() }()
-	return j.inTx(ctx, func(tx *sql.Tx) error {
-		var seen int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM journalImports WHERE source = ?`, source).Scan(&seen); err != nil {
-			return err
-		}
-		if seen > 0 {
-			return nil
-		}
-		n := 0
-		scanner := bufio.NewScanner(f)
-		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			if len(line) == 0 {
-				continue
-			}
-			if err := put(tx, line); err != nil {
-				return fmt.Errorf("%s line %d: %w", path, n+1, err)
-			}
-			n++
-		}
-		if err := scanner.Err(); err != nil {
-			return fmt.Errorf("read %q: %w", path, err)
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO journalImports (source, entries) VALUES (?, ?)`, source, n)
-		return err
-	})
-}
-
-// importEarningsJournal takes in an earnings.log JSON-lines journal.
-func (j *journalDB) importEarningsJournal(ctx context.Context, source, path string) error {
-	return j.importJSONLines(ctx, source, path, func(tx *sql.Tx, line []byte) error {
-		var e EarningLogEntry
-		if err := json.Unmarshal(line, &e); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, insertEarning, e.OrderID, e.ChainID, e.Currency, e.WitnessPubKey,
-			e.Amount, e.AttestationID, unixNanos(e.SettledAt))
-		return err
-	})
-}
-
-// importDistributionJournal takes in a distribution.log JSON-lines journal. A
-// round ID the journal holds twice keeps its last line, as the journal's own
-// replay did.
-func (j *journalDB) importDistributionJournal(ctx context.Context, source, path string) error {
-	return j.importJSONLines(ctx, source, path, func(tx *sql.Tx, line []byte) error {
-		var e distributionLogEntry
-		if err := json.Unmarshal(line, &e); err != nil {
-			return err
-		}
-		raw, err := json.Marshal(&e)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT OR REPLACE INTO distributionRounds (roundId, entry) VALUES (?, ?)`, e.RoundID, string(raw))
-		return err
-	})
 }
