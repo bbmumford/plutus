@@ -98,7 +98,6 @@ type DefaultEVMPayoutBuilderEntry struct {
 var DefaultEVMPayoutBuilders = []DefaultEVMPayoutBuilderEntry{
 	// Native-currency payouts.
 	{ChainID: "polygon", EVMChainID: 137, Currency: "POL", IsERC20: false},
-	{ChainID: "polygon", EVMChainID: 137, Currency: "MATIC", IsERC20: false}, // legacy name
 	{ChainID: "ethereum", EVMChainID: 1, Currency: "ETH", IsERC20: false},
 	{ChainID: "arbitrum", EVMChainID: 42161, Currency: "ETH", IsERC20: false},
 	{ChainID: "bsc", EVMChainID: 56, Currency: "BNB", IsERC20: false},

@@ -923,7 +923,7 @@ func denormalizeChainID(chainID string) string {
 		return "BTC"
 	case "arbitrum":
 		return "ARB"
-	case "polygon", "matic":
+	case "polygon":
 		return "POLYGON"
 	default:
 		return chainID
@@ -936,7 +936,7 @@ func chainCurrency(chain string) string {
 	case "ETH", "ARB":
 		return "ETH"
 	case "POLYGON":
-		return "MATIC"
+		return "POL"
 	case "SOL":
 		return "SOL"
 	case "BTC":
@@ -1778,7 +1778,7 @@ func chainIDToCoinType(chainID string) uint32 {
 	switch chainID {
 	case "ethereum", "eth":
 		return 60
-	case "polygon", "matic":
+	case "polygon":
 		return 966
 	case "bitcoin", "btc":
 		return 0

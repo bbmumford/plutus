@@ -32,7 +32,7 @@ const (
 // TokenSpec describes a single ERC20 (or native) currency on a chain.
 type TokenSpec struct {
 	// Address is the contract address (hex, 0x-prefixed) for ERC20 tokens.
-	// Empty string means native coin (ETH, MATIC, BNB, etc.).
+	// Empty string means native coin (ETH, POL, BNB, etc.).
 	Address  string `json:"address"`
 	Symbol   string `json:"symbol"`
 	Decimals uint8  `json:"decimals"`
@@ -46,7 +46,7 @@ type ChainSpec struct {
 	ID           uint64        `json:"id"`           // EVM chain ID
 	Name         string        `json:"name"`         // canonical lowercase name (polygon, ethereum, ...)
 	RPCURL       string        `json:"rpcUrl"`       // default public RPC URL
-	NativeSymbol string        `json:"nativeSymbol"` // ETH, MATIC, BNB, ...
+	NativeSymbol string        `json:"nativeSymbol"` // ETH, POL, BNB, ...
 	GasModel     GasModel      `json:"gasModel"`     // "eip1559" or "legacy"
 	BlockTime    time.Duration `json:"-"`            // derived from BlockTimeMs
 	BlockTimeMs  uint64        `json:"blockTimeMs"`  // marshaled form

@@ -826,7 +826,7 @@ func chainIDToCoinType(chainID string) uint32 {
 	switch chainID {
 	case "ethereum", "eth":
 		return 60
-	case "polygon", "matic":
+	case "polygon":
 		return 966
 	case "bitcoin", "btc":
 		return 0

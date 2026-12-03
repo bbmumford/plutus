@@ -4,7 +4,7 @@
       "id": 137,
       "name": "polygon",
       "rpcUrl": "https://polygon-rpc.com",
-      "nativeSymbol": "MATIC",
+      "nativeSymbol": "POL",
       "gasModel": "eip1559",
       "blockTimeMs": 2000,
       "explorerUrl": "https://polygonscan.com",

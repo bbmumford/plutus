@@ -47,7 +47,7 @@ type EVMBalanceProvider struct {
 
 // NewEVMBalanceProvider constructs a provider using the given EVMClient. The
 // nativeDecimals argument controls how many decimals the native asset uses
-// (18 for ETH/MATIC/BNB; pass 18 for all current EVM chains).
+// (18 for ETH/POL/BNB; pass 18 for all current EVM chains).
 func NewEVMBalanceProvider(client *EVMClient, nativeDecimals uint64) (*EVMBalanceProvider, error) {
 	if client == nil {
 		return nil, errors.New("evm/balance: client is nil")

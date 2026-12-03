@@ -46,7 +46,7 @@ type BalanceSnapshot struct {
 type ChainBalanceProvider interface {
 	// QueryBalance returns the current balance for (addr, token) on the
 	// provider's chain. token is empty for the chain's native asset (ETH,
-	// MATIC, BTC...) and a contract address for ERC20-style tokens.
+	// POL, BTC...) and a contract address for ERC20-style tokens.
 	QueryBalance(ctx context.Context, addr, token string) (BalanceSnapshot, error)
 }
 

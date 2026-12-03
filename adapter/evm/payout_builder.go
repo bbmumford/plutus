@@ -56,7 +56,7 @@ const (
 // One builder instance is bound to exactly one chain and one currency. The
 // registry wires up one builder per supported pair.
 //
-// Native-currency payouts (ETH/MATIC/BNB/...): encoded as aggregate3Value,
+// Native-currency payouts (ETH/POL/BNB/...): encoded as aggregate3Value,
 // where each Call3Value carries target=recipient, allowFailure=false,
 // value=payout amount, callData="". The aggregate tx's value = sum(payouts).
 //
@@ -87,7 +87,7 @@ type EVMPayoutBuilder struct {
 	// builders; required for ERC20 builders. The PRC.distributeWindow path
 	// can ONLY disburse ERC20 tokens (it calls safeTransfer on the supplied
 	// token address); native-currency builders that want first-writer-wins
-	// must deploy a wrapped native token (WETH/WMATIC/WBNB) and wire its
+	// must deploy a wrapped native token (WETH/WPOL/WBNB) and wire its
 	// address here instead.
 	TokenAddress string
 	// IsERC20 selects the ABI path. When true, uses aggregate3 with
