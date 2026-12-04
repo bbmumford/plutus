@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0](https://github.com/bbmumford/plutus/compare/v0.2.0...v0.3.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* Polygon's native currency code is POL in the chain table, the payout builders and the wasm bridge
+* one canonical-PRC check, IsCanonicalPRCAddress(chainID, addr), refuses a chain the PRC is not deployed on
+
+### Bug Fixes
+
+* one canonical-PRC check, IsCanonicalPRCAddress(chainID, addr), refuses a chain the PRC is not deployed on ([efff531](https://github.com/bbmumford/plutus/commit/efff5311bdc52dce9e9864c3707918acea3ace84))
+* Polygon's native currency code is POL in the chain table, the payout builders and the wasm bridge ([af8249c](https://github.com/bbmumford/plutus/commit/af8249cd5258050070abbbf0df055710443a703d))
+
 ## [0.2.0](https://github.com/bbmumford/plutus/compare/v0.1.0...v0.2.0) (2026-12-03)
 
 
