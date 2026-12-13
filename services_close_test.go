@@ -53,7 +53,11 @@ func TestStopServicesReleasesEverySubscription(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer second.Close()
+	t.Cleanup(func() {
+		if err := second.Close(); err != nil {
+			t.Errorf("Close of the rebuilt SDK: %v", err)
+		}
+	})
 	for _, topic := range plutusTopics() {
 		if got := n.Subscribers(topic); got != 1 {
 			t.Fatalf("%s has %d subscribers after a rebuild, want 1", topic, got)
