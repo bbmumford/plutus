@@ -11,15 +11,26 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/plutus/internal/swarmtopic"
 )
 
-// stateApplyFixture is a registry holding one signed registration, the state
-// store whisper's StatefulMerge sync hands a peer's records to, and the key
-// the registration was signed with.
-func stateApplyFixture(t *testing.T) (*WitnessRegistry, *witnessStateStore, WitnessRegistration) {
+// peerRecords applies a record a peer sent the way the registry takes one in:
+// decodeRegistration, then merge's rule, reporting merge's verdict.
+type peerRecords struct{ registry *WitnessRegistry }
+
+func (p peerRecords) Apply(data []byte) error {
+	reg, err := decodeRegistration(data)
+	if err != nil {
+		return err
+	}
+	return p.registry.merge(reg)
+}
+
+// stateApplyFixture is a registry holding one signed registration, the path a
+// peer's records are applied through, and the registration.
+func stateApplyFixture(t *testing.T) (*WitnessRegistry, peerRecords, WitnessRegistration) {
 	t.Helper()
-	reg := NewWitnessRegistry(whisper.NewEngine(), nil)
+	reg := NewWitnessRegistry(swarmtopic.NewLoopback("self"), nil)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
@@ -38,7 +49,7 @@ func stateApplyFixture(t *testing.T) (*WitnessRegistry, *witnessStateStore, Witn
 	if err := reg.Register(honest); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	return reg, &witnessStateStore{registry: reg}, honest
+	return reg, peerRecords{registry: reg}, honest
 }
 
 func wireOf(t *testing.T, r WitnessRegistration) []byte {
@@ -54,9 +65,8 @@ func wireOf(t *testing.T, r WitnessRegistration) []byte {
 	return b
 }
 
-// State sync admits what gossip admits and refuses what gossip refuses: a
-// peer cannot redirect a witness's fee payouts by sending through Apply the
-// record OnBroadcast drops.
+// A peer cannot redirect a witness's fee payouts with a record whose
+// signature does not verify.
 func TestStateApplyRefusesAnUnsignedPayoutAddressChange(t *testing.T) {
 	reg, store, honest := stateApplyFixture(t)
 	forged := honest
@@ -109,20 +119,20 @@ func TestStateApplyRefusesAnUnsignedFirstContact(t *testing.T) {
 	}
 }
 
-// The reputation update UpdateReputation re-publishes keeps the original
-// signature over fields it did not change; state sync must admit it, as gossip
-// does, or reputation never converges.
-func TestStateApplyAdmitsAReputationOnlyUpdate(t *testing.T) {
+// A reputation change keeps the witness's signature over fields it did not
+// change, which no longer verifies: a peer's such record is refused, and the
+// held entry keeps its reputation.
+func TestStateApplyRefusesAReputationOnlyUpdate(t *testing.T) {
 	reg, store, honest := stateApplyFixture(t)
 	bumped := honest
 	bumped.Reputation = 0.9
 	bumped.RegisteredAt = honest.RegisteredAt.Add(time.Minute)
 
-	if err := store.Apply(wireOf(t, bumped)); err != nil {
-		t.Fatalf("Apply refused a reputation-only update: %v", err)
+	if err := store.Apply(wireOf(t, bumped)); err == nil {
+		t.Fatal("Apply admitted a reputation change whose signature does not verify")
 	}
-	if got := reg.Get(honest.PubKey).Reputation; got != 0.9 {
-		t.Fatalf("Reputation = %v, want 0.9", got)
+	if got := reg.Get(honest.PubKey).Reputation; got != 0.5 {
+		t.Fatalf("Reputation = %v, want 0.5", got)
 	}
 }
 

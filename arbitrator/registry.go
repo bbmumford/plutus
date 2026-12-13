@@ -10,15 +10,16 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/bbmumford/plutus/canonical"
 	"github.com/bbmumford/plutus/internal/gossipstate"
+	"github.com/bbmumford/plutus/internal/swarmtopic"
 
 	"github.com/bbmumford/ledger/cache"
-	"github.com/bbmumford/whisper"
 )
 
 // topicArbitrators is resolved at init time from the protocol fingerprint
@@ -108,36 +109,41 @@ func VerifyProfile(p *ArbitratorProfile) bool {
 	return ed25519.Verify(p.PubKey, digest, p.Signature)
 }
 
-// ArbitratorRegistry tracks arbitrator profiles via Whisper gossip and Ledger
-// storage. Profiles are gossiped on the plutus.arbitrators StatefulMerge topic.
+// ArbitratorRegistry tracks arbitrator profiles via swarm gossip and Ledger
+// storage. Each profile is published into its arbitrator key's slot on
+// plutus.arbitrators.
 type ArbitratorRegistry struct {
-	engine *whisper.Engine
-	cache  *cache.DirectoryCache
+	node  swarmtopic.Node
+	subs  swarmtopic.Subscriptions
+	store *arbitratorStateStore
+	cache *cache.DirectoryCache
 
 	mu      sync.RWMutex
 	entries map[string]*ArbitratorProfile // hex(pubkey) -> profile
 }
 
-// NewArbitratorRegistry creates a registry wired to Whisper for gossip
-// propagation and Ledger for persistent storage.
-func NewArbitratorRegistry(engine *whisper.Engine, c *cache.DirectoryCache) *ArbitratorRegistry {
+// NewArbitratorRegistry creates a registry on the host's swarm node for
+// gossip propagation and Ledger for persistent storage. A nil node keeps the
+// registry local.
+func NewArbitratorRegistry(node swarmtopic.Node, c *cache.DirectoryCache) *ArbitratorRegistry {
 	r := &ArbitratorRegistry{
-		engine:  engine,
+		node:    node,
 		cache:   c,
 		entries: make(map[string]*ArbitratorProfile),
 	}
+	r.store = &arbitratorStateStore{cache: c, registry: r}
 
-	// Register the StatefulMerge topic before subscribing so that
-	// delta-sync and Apply work correctly for arbitrator records. whisper
-	// refuses this config only when the topic name is already registered on
-	// the engine, so the error is not kept.
-	_ = engine.RegisterTopic(topicArbitrators, whisper.TopicConfig{
-		Mode:  whisper.StatefulMerge,
-		Store: &arbitratorStateStore{cache: c, registry: r},
-	})
-
-	engine.Subscribe(topicArbitrators, r)
+	// A fresh Subscriptions is open, so the only refusal is the node's own,
+	// and a service that hears nothing still works locally.
+	_ = r.subs.Subscribe(node, topicArbitrators, r)
 	return r
+}
+
+// Close releases the registry's subscription on the host's node, which
+// outlives the registry: after Close no profile reaches it from the node. It
+// is safe to call more than once.
+func (r *ArbitratorRegistry) Close() {
+	r.subs.Close()
 }
 
 // Register adds or updates an arbitrator profile. The profile must have a valid
@@ -174,30 +180,34 @@ func (r *ArbitratorRegistry) Register(profile ArbitratorProfile) error {
 	r.entries[key] = &profile
 	r.mu.Unlock()
 
-	// Gossip the registration via Whisper. For StatefulMerge topics, we apply
-	// to the topic's StateStore. If the topic is not yet registered, we
-	// serialize and publish for propagation.
+	// Persist the registration through the state store, then publish it
+	// into this arbitrator key's slot for remote peers.
 	payload, err := json.Marshal(profile)
 	if err != nil {
 		return fmt.Errorf("arbitrator: marshal profile: %w", err)
 	}
 
-	cfg, ok := r.engine.Registry().Get(topicArbitrators)
-	if ok && cfg.Store != nil {
-		if err := cfg.Store.Apply(payload); err != nil {
-			return fmt.Errorf("arbitrator: apply to state store: %w", err)
-		}
+	if err := r.store.Apply(payload); err != nil {
+		return fmt.Errorf("arbitrator: apply to state store: %w", err)
+	}
+	if err := swarmtopic.Publish(r.node, topicArbitrators, key, payload); err != nil && !errors.Is(err, swarmtopic.ErrNoNode) {
+		return fmt.Errorf("arbitrator: publish profile: %w", err)
 	}
 
 	return nil
 }
 
-// Unregister removes an arbitrator from the registry and publishes a
-// tombstone record so remote peers learn about the removal via gossip.
-func (r *ArbitratorRegistry) Unregister(pubkey ed25519.PublicKey) error {
-	if len(pubkey) != ed25519.PublicKeySize {
-		return fmt.Errorf("arbitrator: invalid public key size %d", len(pubkey))
+// Unregister withdraws the arbitrator whose key is priv: it removes the
+// registration and publishes an unavailable profile, signed by priv, into the
+// arbitrator key's slot so remote peers learn about the withdrawal. The
+// profile must be signed by the arbitrator: merge (local and on every peer)
+// refuses a profile whose signature does not verify, and the registry holds
+// no arbitrator's private key.
+func (r *ArbitratorRegistry) Unregister(priv ed25519.PrivateKey) error {
+	if len(priv) != ed25519.PrivateKeySize {
+		return fmt.Errorf("arbitrator: invalid private key size %d", len(priv))
 	}
+	pubkey := priv.Public().(ed25519.PublicKey)
 	key := hex.EncodeToString(pubkey)
 
 	r.mu.Lock()
@@ -214,17 +224,20 @@ func (r *ArbitratorRegistry) Unregister(pubkey ed25519.PublicKey) error {
 	tombstone := *existing
 	tombstone.Availability = false
 	tombstone.RegisteredAt = time.Now()
+	if err := SignProfile(&tombstone, priv); err != nil {
+		return fmt.Errorf("arbitrator: sign tombstone: %w", err)
+	}
 
 	payload, err := json.Marshal(tombstone)
 	if err != nil {
 		return fmt.Errorf("arbitrator: marshal tombstone: %w", err)
 	}
 
-	cfg, ok := r.engine.Registry().Get(topicArbitrators)
-	if ok && cfg.Store != nil {
-		if err := cfg.Store.Apply(payload); err != nil {
-			return fmt.Errorf("arbitrator: apply tombstone to state store: %w", err)
-		}
+	if err := r.store.Apply(payload); err != nil {
+		return fmt.Errorf("arbitrator: apply tombstone to state store: %w", err)
+	}
+	if err := swarmtopic.Publish(r.node, topicArbitrators, key, payload); err != nil && !errors.Is(err, swarmtopic.ErrNoNode) {
+		return fmt.Errorf("arbitrator: publish tombstone: %w", err)
 	}
 
 	return nil
@@ -301,7 +314,7 @@ func (r *ArbitratorRegistry) Count() int {
 	return len(r.entries)
 }
 
-// OnBroadcast implements whisper.Subscriber. It receives gossiped arbitrator
+// OnBroadcast implements swarmtopic.Receiver. It receives gossiped arbitrator
 // profiles and merges them into the local registry.
 func (r *ArbitratorRegistry) OnBroadcast(topic string, from string, payload []byte) {
 	if topic != topicArbitrators {
@@ -345,15 +358,15 @@ func (r *ArbitratorRegistry) merge(profile *ArbitratorProfile) error {
 	return nil
 }
 
-// arbitratorStateStore implements whisper.StateStore for the arbitrator
-// StatefulMerge topic. It wraps the Ledger cache for persistent storage
+// arbitratorStateStore is the registry's persistence path and record-set
+// view. It wraps the Ledger cache for persistent storage
 // and the in-memory registry for fast lookups.
 type arbitratorStateStore struct {
 	cache    *cache.DirectoryCache
 	registry *ArbitratorRegistry
 }
 
-// Fingerprint summarises every arbitrator record for whisper's G2 digest.
+// Fingerprint summarises every arbitrator record (gossipstate.Fingerprint).
 func (s *arbitratorStateStore) Fingerprint() uint64 {
 	return gossipstate.Fingerprint(s.Snapshot())
 }

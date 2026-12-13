@@ -127,6 +127,34 @@ func (c *EVMClient) Call(ctx context.Context, to string, callData []byte, block 
 	return hexDecode(hexResult)
 }
 
+// QueryChain runs a JSON-RPC read on the client's chain and returns the raw
+// result; it makes an EVMClient the chain reader a broadcast witness answers
+// relayed chain queries with (witness.ChainReader), which refuses anything
+// that is not a read before it gets here. chainID is the client's own.
+func (c *EVMClient) QueryChain(ctx context.Context, _ string, method string, params json.RawMessage) (json.RawMessage, error) {
+	res, err := c.transport.SendRPC(ctx, c.chainID, method, params)
+	if err != nil {
+		return nil, fmt.Errorf("evm: %s: %w", method, err)
+	}
+	return res, nil
+}
+
+// GasPrice returns the chain's suggested legacy gas price (eth_gasPrice).
+func (c *EVMClient) GasPrice(ctx context.Context) (*big.Int, error) {
+	result, err := c.call(ctx, "eth_gasPrice")
+	if err != nil {
+		return nil, err
+	}
+	return decodeHexBigInt(result)
+}
+
+// SubmitTx sends signedTx with eth_sendRawTransaction and returns its
+// hash; it makes an EVMClient the submitter a broadcast witness holds for
+// its chain (witness.TxSubmitter). chainID is the client's own.
+func (c *EVMClient) SubmitTx(ctx context.Context, _ string, signedTx []byte) (string, error) {
+	return c.SendTx(ctx, hex.EncodeToString(signedTx))
+}
+
 // SendTx sends a signed transaction to the network via the witness mesh.
 // Returns the transaction hash.
 func (c *EVMClient) SendTx(ctx context.Context, signedTxHex string) (string, error) {
@@ -209,6 +237,24 @@ func (c *EVMClient) GetTransactionCount(ctx context.Context, addr string) (uint6
 		return 0, err
 	}
 
+	return decodeHexUint64(result)
+}
+
+// BlockTag is block as the block parameter of a JSON-RPC read that names its
+// block (eth_call, eth_getTransactionCount).
+func BlockTag(block uint64) string { return fmt.Sprintf("0x%x", block) }
+
+// TransactionCountAt returns addr's confirmed nonce as of block: the number
+// of its transactions mined up to that block, with nothing from any pending
+// pool.
+func (c *EVMClient) TransactionCountAt(ctx context.Context, addr string, block uint64) (uint64, error) {
+	if addr == "" {
+		return 0, errors.New("evm: address is empty")
+	}
+	result, err := c.call(ctx, "eth_getTransactionCount", addr, BlockTag(block))
+	if err != nil {
+		return 0, err
+	}
 	return decodeHexUint64(result)
 }
 

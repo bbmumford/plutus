@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/plutus/internal/swarmtopic"
 )
 
 // fakeProvider implements ChainBalanceProvider with a scripted BalanceSnapshot.
@@ -30,17 +30,17 @@ func (f *fakeProvider) QueryBalance(ctx context.Context, addr, token string) (Ba
 	return f.snap, nil
 }
 
-// newTestEngine is a stdlib-only helper that returns a fresh whisper engine.
+// newTestEngine returns a fresh loopback node.
 // All BalanceVerifiers created against the same engine share the in-memory
 // subscriber list, so client and witnesses communicate in-process.
-func newTestEngine() *whisper.Engine {
-	return whisper.NewEngine()
+func newTestEngine() *swarmtopic.Loopback {
+	return swarmtopic.NewLoopback("self")
 }
 
 // newTestWitness spins up a BalanceVerifier in witness mode against the shared
 // engine with the given provider for "testchain". It runs Run in a goroutine
 // until ctx is cancelled.
-func newTestWitness(t *testing.T, ctx context.Context, engine *whisper.Engine, chain string, p ChainBalanceProvider) *BalanceVerifier {
+func newTestWitness(t *testing.T, ctx context.Context, engine *swarmtopic.Loopback, chain string, p ChainBalanceProvider) *BalanceVerifier {
 	t.Helper()
 	_, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {

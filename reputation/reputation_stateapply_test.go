@@ -12,14 +12,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/plutus/internal/swarmtopic"
 )
 
 // State sync admits a record only under the rule gossip applies: a record whose
 // signature does not verify, or whose score is outside [-1, 1], is refused by
 // Apply as OnBroadcast drops it, so no peer can move a subject's score by sync.
 func TestStateApplyRefusesWhatGossipRefuses(t *testing.T) {
-	svc := NewReputationService(whisper.NewEngine(), nil)
+	svc := NewReputationService(swarmtopic.NewLoopback("self"), nil)
 	store := &reputationStateStore{service: svc, topic: topicRepTrades}
 	subject, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

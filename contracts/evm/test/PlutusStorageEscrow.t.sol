@@ -3,8 +3,10 @@ pragma solidity ^0.8.24;
 
 import {Test, console} from "forge-std/Test.sol";
 import {PlutusStorageEscrow} from "../PlutusStorageEscrow.sol";
+import {StorageChallenge} from "../libraries/StorageChallenge.sol";
 import {ProtocolRegistry} from "../ProtocolRegistry.sol";
 import {IERC20} from "../interfaces/IERC20.sol";
+import {ContentTree} from "./ContentTree.sol";
 
 /// @title MockERC20
 /// @notice Minimal ERC20 for storage-escrow testing.
@@ -61,6 +63,7 @@ contract PlutusStorageEscrowTest is Test {
     uint256 constant REP_FACTOR = 3;
     bytes32 constant CID_HASH = keccak256("bafybeiexampleciddeadbeef");
     bytes32 constant PUB_KEY_HASH = bytes32(uint256(0xdeadbeef));
+    bytes content = ContentTree.pattern(4 * ContentTree.LEAF + 100);
 
     function setUp() public {
         token = new MockERC20();
@@ -81,7 +84,6 @@ contract PlutusStorageEscrowTest is Test {
     function _deploy() internal returns (PlutusStorageEscrow e) {
         vm.prank(sellerAddr);
         token.approve(type(uint256).max > 0 ? address(this) : address(0), 0); // noop, silence lint
-        vm.prank(sellerAddr);
         // Calculate the to-be-deployed address so we can approve it. Foundry
         // provides computeCreateAddress for this; we use it by pre-computing.
         address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
@@ -91,13 +93,36 @@ contract PlutusStorageEscrowTest is Test {
             address(prc),
             address(token),
             sellerAddr,
+            sellerAddr,
             replicatorAddr,
             CID_HASH,
             DURATION_SECS,
             REP_FACTOR,
             TOTAL_FEE,
-            block.timestamp + 7 days
+            block.timestamp + 7 days,
+            ContentTree.root(content),
+            content.length
         );
+    }
+
+    /// @dev The challenger opens a challenge and its seed block is mined.
+    function _open(PlutusStorageEscrow e) internal {
+        uint256 seedBlock = block.number + 1;
+        vm.prank(challengerAddr);
+        e.openChallenge();
+        vm.roll(block.number + 2);
+        vm.setBlockhash(seedBlock, keccak256(abi.encode("seed", seedBlock, address(e))));
+    }
+
+    /// @dev The replicator answers the open challenge from the content it
+    ///      holds; corrupt changes one byte of the leaf it sends.
+    function _answer(PlutusStorageEscrow e, bool corrupt) internal {
+        (bool ready, uint256 index,) = e.challengeLeaf();
+        assertTrue(ready, "challenge leaf not ready");
+        (bytes memory leaf, bytes32[] memory path) = ContentTree.proof(content, index);
+        if (corrupt) leaf[0] = bytes1(uint8(leaf[0]) ^ 1);
+        vm.prank(replicatorAddr);
+        e.respond(index, leaf, path);
     }
 
     function _bondReplicator(PlutusStorageEscrow e) internal {
@@ -127,7 +152,7 @@ contract PlutusStorageEscrowTest is Test {
 
     function testRefundIfNoBondBeforeDeadline() public {
         PlutusStorageEscrow e = _deploy();
-        vm.warp(block.timestamp + 8 days);
+        vm.warp(vm.getBlockTimestamp() + 8 days);
         vm.prank(sellerAddr);
         e.refundUnbonded();
         assertEq(uint256(e.status()), uint256(PlutusStorageEscrow.Status.Refunded));
@@ -145,16 +170,8 @@ contract PlutusStorageEscrowTest is Test {
         PlutusStorageEscrow e = _deploy();
         _bondReplicator(e);
 
-        bytes32 nonce = keccak256("nonce-1");
-        // Replicator's correct response = keccak256(piece || nonce).
-        bytes memory piece = bytes("the plaintext piece bytes");
-        bytes32 expected = keccak256(abi.encodePacked(piece, nonce));
-
-        vm.prank(challengerAddr);
-        e.openChallenge(nonce, expected);
-
-        vm.prank(replicatorAddr);
-        e.respond(expected);
+        _open(e);
+        _answer(e, false);
 
         assertFalse(e.hasOpenChallenge());
         assertEq(e.missCount(), 0);
@@ -164,15 +181,8 @@ contract PlutusStorageEscrowTest is Test {
         PlutusStorageEscrow e = _deploy();
         _bondReplicator(e);
 
-        bytes32 nonce = keccak256("nonce-wrong");
-        bytes32 expected = keccak256("the correct answer");
-        bytes32 wrong = keccak256("the wrong answer");
-
-        vm.prank(challengerAddr);
-        e.openChallenge(nonce, expected);
-
-        vm.prank(replicatorAddr);
-        e.respond(wrong);
+        _open(e);
+        _answer(e, true);
 
         assertFalse(e.hasOpenChallenge());
         assertEq(e.missCount(), 1);
@@ -188,18 +198,12 @@ contract PlutusStorageEscrowTest is Test {
         uint256 challengerPre = token.balanceOf(challengerAddr);
 
         // First miss.
-        bytes32 n1 = keccak256("n1");
-        vm.prank(challengerAddr);
-        e.openChallenge(n1, keccak256("right1"));
-        vm.prank(replicatorAddr);
-        e.respond(keccak256("wrong1"));
+        _open(e);
+        _answer(e, true);
 
         // Second miss (same week).
-        bytes32 n2 = keccak256("n2");
-        vm.prank(challengerAddr);
-        e.openChallenge(n2, keccak256("right2"));
-        vm.prank(replicatorAddr);
-        e.respond(keccak256("wrong2"));
+        _open(e);
+        _answer(e, true);
 
         assertEq(uint256(e.status()), uint256(PlutusStorageEscrow.Status.Slashed));
         assertEq(e.slashedAmount(), e.bondAmount());
@@ -217,12 +221,10 @@ contract PlutusStorageEscrowTest is Test {
         PlutusStorageEscrow e = _deploy();
         _bondReplicator(e);
 
-        bytes32 n = keccak256("expiry");
-        vm.prank(challengerAddr);
-        e.openChallenge(n, keccak256("expected"));
+        _open(e);
 
         // Jump past 24h.
-        vm.warp(block.timestamp + 25 hours);
+        vm.warp(vm.getBlockTimestamp() + 25 hours);
 
         // Anyone can expire.
         e.expireChallenge();
@@ -234,16 +236,15 @@ contract PlutusStorageEscrowTest is Test {
         PlutusStorageEscrow e = _deploy();
         _bondReplicator(e);
 
-        bytes32 n = keccak256("late");
-        bytes32 expected = keccak256("correct");
-        vm.prank(challengerAddr);
-        e.openChallenge(n, expected);
+        _open(e);
+        (, uint256 index,) = e.challengeLeaf();
+        (bytes memory leaf, bytes32[] memory path) = ContentTree.proof(content, index);
 
-        vm.warp(block.timestamp + 25 hours);
+        vm.warp(vm.getBlockTimestamp() + 25 hours);
 
         vm.prank(replicatorAddr);
-        vm.expectRevert(PlutusStorageEscrow.ChallengeWindowClosed.selector);
-        e.respond(expected);
+        vm.expectRevert(StorageChallenge.ChallengeWindowClosed.selector);
+        e.respond(index, leaf, path);
     }
 
     function testWeeklyReleasePaysReplicator() public {
@@ -251,7 +252,7 @@ contract PlutusStorageEscrowTest is Test {
         _bondReplicator(e);
 
         uint256 pre = token.balanceOf(replicatorAddr);
-        vm.warp(block.timestamp + 7 days);
+        vm.warp(vm.getBlockTimestamp() + 7 days);
         // Anyone can call releaseWeekly.
         e.releaseWeekly();
         uint256 post = token.balanceOf(replicatorAddr);
@@ -265,7 +266,7 @@ contract PlutusStorageEscrowTest is Test {
         _bondReplicator(e);
 
         for (uint256 i = 0; i < DURATION_WEEKS; i++) {
-            vm.warp(block.timestamp + 7 days);
+            vm.warp(vm.getBlockTimestamp() + 7 days);
             e.releaseWeekly();
         }
         assertEq(uint256(e.status()), uint256(PlutusStorageEscrow.Status.Completed));
@@ -306,10 +307,10 @@ contract PlutusStorageEscrowTest is Test {
         PlutusStorageEscrow e = _deploy();
         _bondReplicator(e);
         vm.prank(challengerAddr);
-        e.openChallenge(keccak256("n"), keccak256("h"));
+        e.openChallenge();
         vm.prank(challengerAddr);
-        vm.expectRevert(PlutusStorageEscrow.ChallengeAlreadyOpen.selector);
-        e.openChallenge(keccak256("n2"), keccak256("h2"));
+        vm.expectRevert(StorageChallenge.ChallengeAlreadyOpen.selector);
+        e.openChallenge();
     }
 
     function testMissCountResetsEachWeek() public {
@@ -317,14 +318,12 @@ contract PlutusStorageEscrowTest is Test {
         _bondReplicator(e);
 
         // One miss in week 1.
-        vm.prank(challengerAddr);
-        e.openChallenge(keccak256("n"), keccak256("expected"));
-        vm.prank(replicatorAddr);
-        e.respond(keccak256("wrong"));
+        _open(e);
+        _answer(e, true);
         assertEq(e.missCountThisWeek(), 1);
 
         // Release week → reset.
-        vm.warp(block.timestamp + 7 days);
+        vm.warp(vm.getBlockTimestamp() + 7 days);
         e.releaseWeekly();
         assertEq(e.missCountThisWeek(), 0);
         // Total miss count does NOT reset.
@@ -344,7 +343,6 @@ contract PlutusStorageEscrowTest is Test {
         uint256 weeks_ = 7;
         uint256 duration = weeks_ * 7 days;
 
-        vm.prank(sellerAddr);
         address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
         vm.prank(sellerAddr);
         token.approve(predicted, totalFeeOdd);
@@ -352,26 +350,25 @@ contract PlutusStorageEscrowTest is Test {
             address(prc),
             address(token),
             sellerAddr,
+            sellerAddr,
             replicatorAddr,
             CID_HASH,
             duration,
             REP_FACTOR,
             totalFeeOdd,
-            block.timestamp + 7 days
+            block.timestamp + 7 days,
+            ContentTree.root(content),
+            content.length
         );
         _bondReplicator(e);
 
         uint256 sellerPre = token.balanceOf(sellerAddr);
 
         // Two misses in the same week → slash.
-        vm.prank(challengerAddr);
-        e.openChallenge(keccak256("dust-n1"), keccak256("dust-r1"));
-        vm.prank(replicatorAddr);
-        e.respond(keccak256("dust-wrong1"));
-        vm.prank(challengerAddr);
-        e.openChallenge(keccak256("dust-n2"), keccak256("dust-r2"));
-        vm.prank(replicatorAddr);
-        e.respond(keccak256("dust-wrong2"));
+        _open(e);
+        _answer(e, true);
+        _open(e);
+        _answer(e, true);
 
         assertEq(uint256(e.status()), uint256(PlutusStorageEscrow.Status.Slashed));
 
@@ -390,7 +387,7 @@ contract PlutusStorageEscrowTest is Test {
         _bondReplicator(e);
 
         for (uint256 i = 0; i < DURATION_WEEKS; i++) {
-            vm.warp(block.timestamp + 7 days);
+            vm.warp(vm.getBlockTimestamp() + 7 days);
             e.releaseWeekly();
         }
         assertEq(uint256(e.status()), uint256(PlutusStorageEscrow.Status.Completed));
@@ -413,7 +410,7 @@ contract PlutusStorageEscrowTest is Test {
         PlutusStorageEscrow e = _deploy();
         _bondReplicator(e);
         for (uint256 i = 0; i < DURATION_WEEKS; i++) {
-            vm.warp(block.timestamp + 7 days);
+            vm.warp(vm.getBlockTimestamp() + 7 days);
             e.releaseWeekly();
         }
         vm.prank(challengerAddr);

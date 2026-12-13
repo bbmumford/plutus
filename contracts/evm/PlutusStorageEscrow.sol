@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {IERC20} from "./interfaces/IERC20.sol";
 import {SafeERC20} from "./libraries/SafeERC20.sol";
 import {IProtocolRegistry} from "./interfaces/IProtocolRegistry.sol";
+import {StorageChallenge} from "./libraries/StorageChallenge.sol";
 
 /// @title PlutusStorageEscrow
 /// @notice Pinning escrow: seller pays up-front for guaranteed retention of a
@@ -11,16 +12,20 @@ import {IProtocolRegistry} from "./interfaces/IProtocolRegistry.sol";
 ///         peer can challenge; missed responses slash the bond.
 /// @dev One contract instance per (cid, replicator) pair. Replicator-side and
 ///      seller-side lifecycles are intentionally small — the heavy lifting
-///      (fetching, holding, signing responses) happens off-chain; the contract
+///      (fetching, holding, building proofs) happens off-chain; the contract
 ///      is a commitment + payout + slashing state machine.
 ///
 /// Lifecycle:
-///   1. constructor  — seller funds total fee; replicator must post bond via bondReplicator()
+///   1. constructor  — the payer (seller, or factory for it) funds the fee and
+///                     commits the file's Merkle root and size
 ///   2. bondReplicator — replicator deposits 10% bond; status → Active
-///   3. openChallenge — any peer posts a challenge with nonce + expectedHash
-///   4. respond      — replicator submits response within 24h; contract checks hash
-///                     - correct  → clearChallenge; missCount stays put
-///                     - wrong    → miss recorded
+///   3. openChallenge — any peer opens a challenge; it names no hash: the
+///                     leaf it asks for comes from the hash of the block after
+///                     the one it opened in (challengeLeaf)
+///   4. respond      — replicator submits that leaf and its Merkle path within
+///                     24h; the contract checks them against the committed root
+///                     - valid    → challenge cleared; missCount stays put
+///                     - invalid  → miss recorded
 ///                     - timeout  → miss recorded (no response within 24h)
 ///   5. releaseWeekly — anyone can call; advances lastReleaseWeek; pays replicator
 ///                      1/weeksInDuration of the total fee. SEE DESIGN NOTE below.
@@ -49,23 +54,24 @@ import {IProtocolRegistry} from "./interfaces/IProtocolRegistry.sol";
 ///   bondReplicator enforce this with an explicit balance-delta check;
 ///   deployments MUST use a vanilla ERC20 (USDC, DAI, WETH, etc.).
 ///
-/// CRYPTO PRIMITIVE DECISION:
-///   On-chain BLAKE2b-256 is gas-prohibitive. Instead the challenge record on
-///   chain stores an `expectedHash` (`keccak256(piece || nonce)`) the
-///   challenger computed off-chain from the publicly known piece. The
-///   replicator's defense path is to submit their response within the 24h
-///   window, and the contract checks `keccak256(claimedResponse) ==
-///   keccak256(claimedResponse)` trivially — the real verification is that
-///   the response matches the CHALLENGER's pre-committed expectedHash
-///   (which the challenger only knew because they actually held the piece).
-///   See ROADMAP.md section 2 and PlutusStorageEscrow.t.sol.
+/// CHALLENGES ANSWERABLE BY CONSTRUCTION:
+///   The escrow commits the file's Merkle root (ContentProof, leaves of
+///   CONTENT_LEAF_SIZE bytes) and size at creation; the seller's award carries
+///   the same root, and the replicator checks it against the content it
+///   fetched before it bonds. A challenge names no hash and cannot pick its
+///   leaf (StorageChallenge), so none can be opened that the content cannot
+///   answer.
 contract PlutusStorageEscrow {
     using SafeERC20 for IERC20;
+
+    /// @dev Bytes per leaf of the committed file's Merkle tree. diststore's
+    ///      onchain ContentLeafSize is the same number.
+    uint256 public constant CONTENT_LEAF_SIZE = 256;
 
     // --- Constants --------------------------------------------------------
 
     /// @dev Challenge response window: replicator must respond within 24h.
-    uint256 public constant CHALLENGE_WINDOW_SECONDS = 24 hours;
+    uint256 public constant CHALLENGE_WINDOW_SECONDS = StorageChallenge.WINDOW_SECONDS;
 
     /// @dev Bond is 10% of total fee.
     uint256 public constant BOND_BPS = 1_000; // 10%
@@ -101,6 +107,8 @@ contract PlutusStorageEscrow {
     uint256 public immutable startTime;
     uint256 public immutable endTime;
     uint256 public immutable bondDeadline; // if bond not posted by this time, seller can refund
+    bytes32 public immutable contentRoot;  // Merkle root of the stored file (ContentProof)
+    uint256 public immutable contentSize;  // the stored file's length in bytes
 
     // Mutable state.
     Status public status;
@@ -115,15 +123,7 @@ contract PlutusStorageEscrow {
     // Open-challenge tracking. At most one open challenge at a time to keep
     // state cheap + prevent griefing via challenge-spam. A new challenge
     // cannot be opened while one is outstanding.
-    struct Challenge {
-        address challenger;
-        bytes32 nonce;         // random 32 bytes chosen by the challenger
-        bytes32 expectedHash;  // keccak256(piece || nonce), precomputed off-chain
-        uint256 openedAt;      // wall-clock when the challenge was opened
-        bool open;             // true until respond() or expireChallenge() closes it
-    }
-
-    Challenge public currentChallenge;
+    StorageChallenge.Challenge public currentChallenge;
 
     // --- Events -----------------------------------------------------------
 
@@ -136,12 +136,8 @@ contract PlutusStorageEscrow {
         uint256 duration
     );
     event ReplicatorBonded(address indexed replicator, uint256 bondAmount);
-    event ChallengeOpened(
-        address indexed challenger,
-        bytes32 nonce,
-        bytes32 expectedHash,
-        uint256 openedAt
-    );
+    event ChallengeOpened(address indexed challenger, uint256 seedBlock, uint256 openedAt);
+    event ChallengeReseeded(uint256 seedBlock);
     event ChallengeResponded(address indexed replicator, bool ok, uint256 respondedAt);
     event ChallengeExpired(address indexed challenger, uint256 expiredAt);
     event MissLogged(address indexed challenger, uint256 weekIndex, uint256 missCountThisWeek);
@@ -156,10 +152,6 @@ contract PlutusStorageEscrow {
     error OnlyReplicator();
     error OnlySeller();
     error InvalidStatus(Status current, Status required);
-    error ChallengeAlreadyOpen();
-    error NoOpenChallenge();
-    error ChallengeWindowNotExpired();
-    error ChallengeWindowClosed();
     error ChallengeResponseWrong();
     error BondAlreadyPosted();
     error BondNotPosted();
@@ -171,35 +163,44 @@ contract PlutusStorageEscrow {
     error DurationTooShort();
     error FeeOnTransferUnsupported();
     error BondAlreadyWithdrawn();
+    error ZeroContent();
 
     // --- Constructor ------------------------------------------------------
 
     /// @param _prc Protocol Registry Contract
     /// @param _token ERC20 used for fee + bond
     /// @param _seller Seller who funded the pin
+    /// @param _payer Account the fee is pulled from: the seller, or the factory that funds the pin for it
     /// @param _replicator Replicator who will store the CID
     /// @param _cidHash keccak256 of the CID string (ASCII); binds this contract to one CID
     /// @param _duration Total pinning duration in seconds (must be multiple of WEEK_SECONDS)
     /// @param _replicationFactor Informational: how many replicators the seller paid for globally
     /// @param _feePerReplicator Total fee this replicator is owed (across the whole duration)
     /// @param _bondDeadline Unix time after which seller can refund if replicator never bonds
+    /// @param _contentRoot Merkle root of the stored file, as the seller's award names it
+    /// @param _contentSize The stored file's length in bytes
     constructor(
         address _prc,
         address _token,
         address _seller,
+        address _payer,
         address _replicator,
         bytes32 _cidHash,
         uint256 _duration,
         uint256 _replicationFactor,
         uint256 _feePerReplicator,
-        uint256 _bondDeadline
+        uint256 _bondDeadline,
+        bytes32 _contentRoot,
+        uint256 _contentSize
     ) {
         if (_prc == address(0)) revert ZeroAddress();
         if (_token == address(0)) revert ZeroAddress();
         if (_seller == address(0)) revert ZeroAddress();
+        if (_payer == address(0)) revert ZeroAddress();
         if (_replicator == address(0)) revert ZeroAddress();
         if (_feePerReplicator == 0) revert ZeroAmount();
         if (_duration < WEEK_SECONDS) revert DurationTooShort();
+        if (_contentRoot == bytes32(0) || _contentSize == 0) revert ZeroContent();
 
         prc = IProtocolRegistry(_prc);
         token = IERC20(_token);
@@ -215,8 +216,10 @@ contract PlutusStorageEscrow {
         startTime = block.timestamp;
         endTime = block.timestamp + _duration;
         bondDeadline = _bondDeadline;
+        contentRoot = _contentRoot;
+        contentSize = _contentSize;
 
-        // Seller must have already approved `_feePerReplicator` to this
+        // The payer must have already approved `_feePerReplicator` to this
         // contract's address. We pull it now in the constructor so the
         // contract is immediately funded with the full fee. Bond is posted
         // separately (replicator calls bondReplicator()).
@@ -228,7 +231,7 @@ contract PlutusStorageEscrow {
         // shortfall that would manifest as failed weekly payouts months
         // later.
         uint256 balanceBefore = token.balanceOf(address(this));
-        token.safeTransferFrom(_seller, address(this), _feePerReplicator);
+        token.safeTransferFrom(_payer, address(this), _feePerReplicator);
         uint256 balanceAfter = token.balanceOf(address(this));
         if (balanceAfter - balanceBefore != _feePerReplicator) revert FeeOnTransferUnsupported();
 
@@ -288,46 +291,50 @@ contract PlutusStorageEscrow {
 
     // --- Challenges -------------------------------------------------------
 
-    /// @notice Any peer opens a challenge: supply a random nonce + the
-    ///         expected keccak256(piece || nonce) they computed off-chain.
+    /// @notice Any peer opens a challenge. It names no hash: the challenged
+    ///         leaf comes from the next block's hash (challengeLeaf).
     /// @dev A challenge that is never answered within CHALLENGE_WINDOW_SECONDS
     ///      can be converted to a miss via expireChallenge().
-    function openChallenge(bytes32 nonce, bytes32 expectedHash) external inStatus(Status.Active) {
-        if (currentChallenge.open) revert ChallengeAlreadyOpen();
-        currentChallenge = Challenge({
-            challenger: msg.sender,
-            nonce: nonce,
-            expectedHash: expectedHash,
-            openedAt: block.timestamp,
-            open: true
-        });
-        emit ChallengeOpened(msg.sender, nonce, expectedHash, block.timestamp);
+    function openChallenge() external inStatus(Status.Active) {
+        uint256 seedBlock = StorageChallenge.open(currentChallenge, msg.sender);
+        emit ChallengeOpened(msg.sender, seedBlock, block.timestamp);
     }
 
-    /// @notice Replicator responds to the open challenge. If the response
-    ///         matches the challenger's precomputed expectedHash, the
-    ///         challenge is cleared; otherwise a miss is logged.
-    /// @param response keccak256(piece || nonce) computed by the replicator
-    function respond(bytes32 response) external onlyReplicator inStatus(Status.Active) {
-        if (!currentChallenge.open) revert NoOpenChallenge();
+    /// @notice The open challenge's leaf: ready once its seed block is mined
+    ///         and while that block's hash is readable (the last 256 blocks);
+    ///         stale once the hash has left that horizon (reseedChallenge).
+    function challengeLeaf() external view returns (bool ready, uint256 index, bool stale) {
+        return StorageChallenge.leaf(currentChallenge, contentSize, CONTENT_LEAF_SIZE);
+    }
 
-        // Must be within the 24h window. After expiration only the challenger
-        // (or anyone, via expireChallenge) can convert it to a miss.
-        if (block.timestamp > currentChallenge.openedAt + CHALLENGE_WINDOW_SECONDS) {
-            revert ChallengeWindowClosed();
-        }
+    /// @notice Anyone moves an open challenge's seed to the next block once
+    ///         the seed block's hash has left the EVM's 256-block horizon, so
+    ///         the challenge stays answerable; its response window is unchanged.
+    function reseedChallenge() external inStatus(Status.Active) {
+        emit ChallengeReseeded(StorageChallenge.reseed(currentChallenge, contentSize, CONTENT_LEAF_SIZE));
+    }
 
-        bool ok = (response == currentChallenge.expectedHash);
-        address challenger = currentChallenge.challenger;
-        delete currentChallenge;
-
+    /// @notice Replicator answers the open challenge, within its window, with
+    ///         the challenged leaf and its Merkle path. A path that proves the
+    ///         leaf against the committed root clears the challenge; any other
+    ///         answer logs a miss; an answer for another index reverts
+    ///         (StorageChallenge.answer).
+    /// @param index The leaf index the answer was built for (challengeLeaf)
+    /// @param leaf The challenged leaf's bytes (CONTENT_LEAF_SIZE, the last leaf shorter)
+    /// @param proof The leaf's siblings from its level up (ContentProof.verify)
+    function respond(uint256 index, bytes calldata leaf, bytes32[] calldata proof)
+        external
+        onlyReplicator
+        inStatus(Status.Active)
+    {
+        (address challenger, bool ok) = StorageChallenge.answer(
+            currentChallenge, contentRoot, contentSize, CONTENT_LEAF_SIZE, index, leaf, proof
+        );
         if (ok) {
             lastResponseTime = block.timestamp;
             emit ChallengeResponded(replicator, true, block.timestamp);
             return;
         }
-
-        // Wrong response — log miss.
         _logMiss(challenger);
         emit ChallengeResponded(replicator, false, block.timestamp);
     }
@@ -336,12 +343,7 @@ contract PlutusStorageEscrow {
     ///         missed challenge as a miss. Typically called by the challenger
     ///         themselves because they stand to earn the bounty on slash.
     function expireChallenge() external inStatus(Status.Active) {
-        if (!currentChallenge.open) revert NoOpenChallenge();
-        if (block.timestamp <= currentChallenge.openedAt + CHALLENGE_WINDOW_SECONDS) {
-            revert ChallengeWindowNotExpired();
-        }
-        address challenger = currentChallenge.challenger;
-        delete currentChallenge;
+        address challenger = StorageChallenge.expire(currentChallenge);
         _logMiss(challenger);
         emit ChallengeExpired(challenger, block.timestamp);
     }

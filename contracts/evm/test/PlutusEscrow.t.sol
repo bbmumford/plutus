@@ -70,7 +70,9 @@ contract PlutusEscrowTest is Test {
             maintainer,
             MAINTAINER_BPS,
             WITNESS_BPS,
-            PUB_KEY_HASH
+            PUB_KEY_HASH,
+            bytes32(0),
+            new bytes32[](0)
         );
 
         // Mint tokens to buyer.
@@ -89,7 +91,10 @@ contract PlutusEscrowTest is Test {
             ESCROW_AMOUNT,
             block.number + 100,
             bytes32(0),
-            witnessHashes
+            witnessHashes,
+            0,
+            address(0),
+            0
         );
     }
 
@@ -306,7 +311,10 @@ contract PlutusEscrowTest is Test {
             ESCROW_AMOUNT,
             block.number + 100,
             bytes32(0),
-            noHashes
+            noHashes,
+            0,
+            address(0),
+            0
         );
 
         // Fund and release.

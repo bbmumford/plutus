@@ -7,7 +7,7 @@ require (
 	github.com/bbmumford/filekind v0.1.2
 	github.com/bbmumford/ledger v0.1.0
 	github.com/bbmumford/ratelimit v0.1.0
-	github.com/bbmumford/whisper v0.0.20
+	github.com/bbmumford/swarm v0.6.0
 	github.com/btcsuite/btcd v0.24.3-0.20250318170759-4f4ea81776d6
 	github.com/btcsuite/btcd/btcutil v1.1.5
 	github.com/btcsuite/btcwallet/walletdb v1.3.5

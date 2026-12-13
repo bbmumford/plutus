@@ -16,11 +16,10 @@ import (
 	"time"
 
 	"github.com/bbmumford/plutus/canonical"
-	"github.com/bbmumford/plutus/internal/gossipstate"
+	"github.com/bbmumford/plutus/internal/swarmtopic"
 
 	ledger "github.com/bbmumford/ledger"
 	"github.com/bbmumford/ledger/cache"
-	"github.com/bbmumford/whisper"
 )
 
 // witnessRegistrationDomain is the domain separator mixed into the canonical
@@ -28,12 +27,18 @@ import (
 // replayed as a signature over any other Plutus-domain payload.
 const witnessRegistrationDomain = "plutus.witness.registration.v1"
 
-// topicWitnesses is resolved at init time from the protocol fingerprint so
-// that forked deployments with a different trust chain use different topics.
-var topicWitnesses string
+// topicWitnesses and topicWitnessReputation are resolved at init time from
+// the protocol fingerprint so that forked deployments with a different trust
+// chain use different topics. topicWitnessReputation carries the observers'
+// signed reputation observations (ReputationObservation).
+var (
+	topicWitnesses         string
+	topicWitnessReputation string
+)
 
 func init() {
 	topicWitnesses = canonical.WitnessTopic()
+	topicWitnessReputation = canonical.WitnessTopic() + ".reputation"
 }
 
 // witnessRegistrationWire is the JSON wire format for gossip serialization.
@@ -226,51 +231,75 @@ func (r *WitnessRegistration) Verify() error {
 }
 
 // WitnessRegistry tracks which nodes are registered as witnesses and what
-// chains they can attest. Backed by Whisper gossip and Ledger storage.
+// chains they can attest. Backed by swarm gossip and Ledger storage.
 type WitnessRegistry struct {
-	engine  *whisper.Engine
+	node    swarmtopic.Node
+	subs    swarmtopic.Subscriptions
 	cache   *cache.DirectoryCache
 	mu      sync.RWMutex
 	entries map[string]*WitnessRegistration // hex(pubkey) -> registration
+
+	// observations holds the admitted reputation observations by witness and
+	// observer (both hex keys); ownObservers names the observer keys this
+	// node observed with (Observe), which count for this node whether or not
+	// they are registered; isArbitrator reports a registered arbitrator
+	// (StartReputation). The maps are made on first use.
+	observations      map[string]map[string]ReputationObservation
+	ownObservers      map[string]bool
+	isArbitrator      func(ed25519.PublicKey) bool
+	reputationStarted bool
 }
 
-// NewWitnessRegistry creates a registry wired to Whisper for gossip
-// propagation and Ledger for persistent storage. It registers the
-// plutus.witnesses topic as StatefulMerge (with delta-sync) and
-// subscribes to receive remote registrations.
-func NewWitnessRegistry(engine *whisper.Engine, c *cache.DirectoryCache) *WitnessRegistry {
+// NewWitnessRegistry creates a registry on the host's swarm node for gossip
+// propagation and Ledger for persistent storage. Each registration is
+// published into its witness key's slot on plutus.witnesses, so a peer that
+// subscribes later is replayed every current registration. A nil node keeps
+// the registry local.
+func NewWitnessRegistry(node swarmtopic.Node, c *cache.DirectoryCache) *WitnessRegistry {
 	r := &WitnessRegistry{
-		engine:  engine,
+		node:    node,
 		cache:   c,
 		entries: make(map[string]*WitnessRegistration),
 	}
 
-	// Register as StatefulMerge so witness registrations are durably stored
-	// and delta-synced between peers, not just fire-and-forget broadcast.
-	_ = engine.RegisterTopic(topicWitnesses, whisper.TopicConfig{
-		Mode:  whisper.StatefulMerge,
-		Store: &witnessStateStore{cache: c, registry: r},
-	})
-
 	// Subscribe to receive remote witness registrations via gossip.
-	engine.Subscribe(topicWitnesses, r)
+	// A fresh Subscriptions is open, so the only refusal is the node's own,
+	// and a service that hears nothing still works locally.
+	_ = r.subs.Subscribe(node, topicWitnesses, r)
 
 	return r
 }
 
-// OnBroadcast implements whisper.Subscriber. It receives witness registrations
+// Close releases the registry's subscription on the host's node, which
+// outlives the registry: after Close no registration reaches it from the
+// node. It is safe to call more than once.
+func (r *WitnessRegistry) Close() {
+	r.subs.Close()
+}
+
+// OnBroadcast implements swarmtopic.Receiver. It receives witness registrations
 // gossiped by remote peers and merges them into the local registry.
 func (r *WitnessRegistry) OnBroadcast(topic string, from string, payload []byte) {
 	if topic != topicWitnesses {
 		return
 	}
-
-	var wire witnessRegistrationWire
-	if err := json.Unmarshal(payload, &wire); err != nil {
+	reg, err := decodeRegistration(payload)
+	if err != nil {
 		return
 	}
 
-	reg := WitnessRegistration{
+	// Silently drop a refused record: gossip frames are best-effort, and a log
+	// line per forged drop would give an attacker an oracle.
+	_ = r.merge(reg)
+}
+
+// decodeRegistration decodes a registration in its wire form.
+func decodeRegistration(payload []byte) (*WitnessRegistration, error) {
+	var wire witnessRegistrationWire
+	if err := json.Unmarshal(payload, &wire); err != nil {
+		return nil, fmt.Errorf("witness: unmarshal registration: %w", err)
+	}
+	return &WitnessRegistration{
 		PubKey:          ed25519.PublicKey(wire.PubKey),
 		ChainIDs:        wire.ChainIDs,
 		Capabilities:    wire.Capabilities,
@@ -278,29 +307,17 @@ func (r *WitnessRegistry) OnBroadcast(topic string, from string, payload []byte)
 		RegisteredAt:    time.Unix(0, wire.RegisteredAt),
 		PayoutAddresses: wire.PayoutAddresses,
 		Signature:       wire.Signature,
-	}
-
-	// Silently drop a refused record: gossip frames are best-effort, and a log
-	// line per forged drop would give an attacker an oracle.
-	_ = r.merge(&reg)
+	}, nil
 }
 
-// merge admits one registration a peer sent, by gossip (OnBroadcast) or by
-// state sync (witnessStateStore.Apply), under one rule, decided and applied
-// under one hold of r.mu so the entry it judged against is the entry it
-// replaces:
-//
-//   - A record whose signature verifies is admitted when it is newer than the
-//     entry held, or when no entry is held.
-//   - A record whose signature does not verify is admitted only as a
-//     reputation update of a held entry: everything but Reputation and
-//     RegisteredAt equal to the held entry, the signature included, and
-//     RegisteredAt later. UpdateReputation re-publishes a record that way,
-//     keeping the original signature over fields it did not change, because
-//     reputation is a local observation and not an attester-signed claim.
-//   - Anything else is refused: an unsigned new witness, or an unsigned change
-//     to its chains, capabilities or PayoutAddresses, which would let any peer
-//     redirect a witness's fee payouts.
+// merge admits one registration a peer sent (OnBroadcast) under one rule,
+// decided and applied under one hold of r.mu so the entry it judged against
+// is the entry it replaces: a record whose witness signature verifies is
+// admitted when it is newer than the entry held, or when no entry is held.
+// A record whose signature does not verify is refused whatever it changes:
+// it carries no claim its witness made, and an unsigned change to a
+// witness's chains, capabilities or PayoutAddresses would let any peer
+// redirect its fee payouts.
 func (r *WitnessRegistry) merge(reg *WitnessRegistration) error {
 	if len(reg.PubKey) != ed25519.PublicKeySize {
 		return fmt.Errorf("witness: invalid public key in registration")
@@ -314,53 +331,11 @@ func (r *WitnessRegistry) merge(reg *WitnessRegistration) error {
 	if haveExisting && !reg.RegisteredAt.After(existing.RegisteredAt) {
 		return nil
 	}
-	if !haveExisting || !reputationOnlyUpdate(existing, reg) {
-		if err := reg.Verify(); err != nil {
-			return fmt.Errorf("witness: the registration's signature does not verify: %w", err)
-		}
+	if err := reg.Verify(); err != nil {
+		return fmt.Errorf("witness: the registration's signature does not verify: %w", err)
 	}
 	r.entries[key] = reg
 	return nil
-}
-
-// reputationOnlyUpdate reports whether next differs from held in Reputation and
-// RegisteredAt alone, the only fields UpdateReputation changes without
-// re-signing.
-func reputationOnlyUpdate(held, next *WitnessRegistration) bool {
-	return bytes.Equal(held.Signature, next.Signature) &&
-		stringsEqual(held.ChainIDs, next.ChainIDs) &&
-		stringsEqual(held.Capabilities, next.Capabilities) &&
-		payoutAddressesEqual(held.PayoutAddresses, next.PayoutAddresses)
-}
-
-func stringsEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// payoutAddressesEqual reports whether two payout-address maps describe
-// byte-identical on-chain payout targets. A nil map and an empty map are
-// treated as equal. Used by OnBroadcast to decide whether a gossiped
-// registration requires signature verification: any change to the payout
-// address map is a security-sensitive mutation and MUST carry a valid sig.
-func payoutAddressesEqual(a, b map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, va := range a {
-		vb, ok := b[k]
-		if !ok || va != vb {
-			return false
-		}
-	}
-	return true
 }
 
 // Register adds or updates a witness registration. The registration must have
@@ -410,8 +385,8 @@ func (r *WitnessRegistry) Register(reg WitnessRegistration) error {
 		return fmt.Errorf("witness: marshal registration: %w", err)
 	}
 
-	// Publish to Whisper gossip for remote peers.
-	if err := r.engine.Publish(topicWitnesses, data); err != nil {
+	// Publish into this witness key's slot for remote peers.
+	if err := swarmtopic.Publish(r.node, topicWitnesses, key, data); err != nil {
 		// Log but do not fail the registration -- local state is already updated.
 		_ = err
 	}
@@ -447,17 +422,20 @@ func (r *WitnessRegistry) Unregister(pubkey ed25519.PublicKey) error {
 	return nil
 }
 
-// FindForChain returns all registered witnesses that support the given chain.
-// Results are sorted by reputation (highest first).
+// FindForChain returns all registered witnesses that support the given chain,
+// sorted by the reputation this node uses for each (Reputation), highest
+// first.
 func (r *WitnessRegistry) FindForChain(chainID string) []WitnessRegistration {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	var results []WitnessRegistration
-	for _, reg := range r.entries {
+	var scores []float64
+	for key, reg := range r.entries {
 		for _, cid := range reg.ChainIDs {
 			if cid == chainID {
 				results = append(results, *reg)
+				scores = append(scores, r.reputationLocked(key))
 				break
 			}
 		}
@@ -465,68 +443,13 @@ func (r *WitnessRegistry) FindForChain(chainID string) []WitnessRegistration {
 
 	// Sort by reputation descending (simple insertion sort — registries are small)
 	for i := 1; i < len(results); i++ {
-		for j := i; j > 0 && results[j].Reputation > results[j-1].Reputation; j-- {
+		for j := i; j > 0 && scores[j] > scores[j-1]; j-- {
 			results[j], results[j-1] = results[j-1], results[j]
+			scores[j], scores[j-1] = scores[j-1], scores[j]
 		}
 	}
 
 	return results
-}
-
-// UpdateReputation adjusts a witness's reputation score by delta. The score
-// is clamped to [0.0, 1.0]. The change is encoded in the registration record
-// and gossiped via the StatefulMerge witness topic so all peers converge on
-// the same reputation state (CRDT-synced via Ledger).
-func (r *WitnessRegistry) UpdateReputation(pubkey ed25519.PublicKey, delta float64) {
-	key := hex.EncodeToString(pubkey)
-
-	r.mu.Lock()
-	reg, ok := r.entries[key]
-	if !ok {
-		r.mu.Unlock()
-		return
-	}
-	reg.Reputation += delta
-	if reg.Reputation > 1.0 {
-		reg.Reputation = 1.0
-	}
-	if reg.Reputation < 0.0 {
-		reg.Reputation = 0.0
-	}
-	// Bump timestamp so the updated record wins during merge.
-	reg.RegisteredAt = time.Now()
-	regCopy := *reg
-	r.mu.Unlock()
-
-	// Gossip the updated registration with new reputation via StatefulMerge.
-	// This ensures all peers converge on the same reputation value.
-	wire := witnessRegistrationWire{
-		PubKey:          []byte(regCopy.PubKey),
-		ChainIDs:        regCopy.ChainIDs,
-		Capabilities:    regCopy.Capabilities,
-		Reputation:      regCopy.Reputation,
-		RegisteredAt:    regCopy.RegisteredAt.UnixNano(),
-		PayoutAddresses: regCopy.PayoutAddresses,
-		Signature:       regCopy.Signature,
-	}
-	data, err := json.Marshal(wire)
-	if err != nil {
-		return
-	}
-
-	// Publish to gossip so remote peers receive the reputation update.
-	_ = r.engine.Publish(topicWitnesses, data)
-
-	// Persist to Ledger cache as a StatefulMerge record.
-	if r.cache != nil {
-		rec := ledger.Record{
-			Topic:     ledger.Topic(topicWitnesses),
-			NodeID:    key,
-			Body:      data,
-			Timestamp: regCopy.RegisteredAt,
-		}
-		_ = r.cache.Apply(rec)
-	}
 }
 
 // Get returns the registration for a specific public key, or nil if not found.
@@ -547,73 +470,4 @@ func (r *WitnessRegistry) Count() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.entries)
-}
-
-// witnessStateStore implements whisper.StateStore for the witness
-// StatefulMerge topic. Same pattern as arbitratorStateStore.
-type witnessStateStore struct {
-	cache    *cache.DirectoryCache
-	registry *WitnessRegistry
-}
-
-// Fingerprint summarises every witness record for whisper's G2 digest.
-func (s *witnessStateStore) Fingerprint() uint64 {
-	return gossipstate.Fingerprint(s.Snapshot())
-}
-
-// Snapshot returns every witness registration in its wire form; a
-// registration that fails to marshal is left out so it does not block
-// the rest.
-func (s *witnessStateStore) Snapshot() [][]byte {
-	s.registry.mu.RLock()
-	defer s.registry.mu.RUnlock()
-
-	records := make([][]byte, 0, len(s.registry.entries))
-	for _, reg := range s.registry.entries {
-		wire := witnessRegistrationWire{
-			PubKey:          []byte(reg.PubKey),
-			ChainIDs:        reg.ChainIDs,
-			Capabilities:    reg.Capabilities,
-			Reputation:      reg.Reputation,
-			RegisteredAt:    reg.RegisteredAt.UnixNano(),
-			PayoutAddresses: reg.PayoutAddresses,
-			Signature:       reg.Signature,
-		}
-		data, err := json.Marshal(wire)
-		if err != nil {
-			continue
-		}
-		records = append(records, data)
-	}
-	return records
-}
-
-// Delta returns the full snapshot: a registration's RegisteredAt is
-// stamped by its author, not by the local Apply, so filtering on it would
-// drop a registration that reached this node after the peer's watermark.
-func (s *witnessStateStore) Delta(_ time.Time) [][]byte {
-	return s.Snapshot()
-}
-
-// Apply stores an incoming witness record, merging by timestamp.
-func (s *witnessStateStore) Apply(data []byte) error {
-	var wire witnessRegistrationWire
-	if err := json.Unmarshal(data, &wire); err != nil {
-		return fmt.Errorf("witness: unmarshal state record: %w", err)
-	}
-
-	if len(wire.PubKey) != ed25519.PublicKeySize {
-		return fmt.Errorf("witness: invalid public key in state record")
-	}
-
-	reg := &WitnessRegistration{
-		PubKey:          ed25519.PublicKey(wire.PubKey),
-		ChainIDs:        wire.ChainIDs,
-		Capabilities:    wire.Capabilities,
-		Reputation:      wire.Reputation,
-		RegisteredAt:    time.Unix(0, wire.RegisteredAt),
-		PayoutAddresses: wire.PayoutAddresses,
-		Signature:       wire.Signature,
-	}
-	return s.registry.merge(reg)
 }

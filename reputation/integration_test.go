@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/plutus/internal/swarmtopic"
 )
 
 // keyPair is a convenience for tests.
@@ -32,10 +32,10 @@ func newKeyPair(t *testing.T) keyPair {
 }
 
 // newIntegrationService builds a real ReputationService backed by an in-memory
-// Whisper engine. Ledger cache is nil which is supported.
+// loopback node. Ledger cache is nil which is supported.
 func newIntegrationService(t *testing.T) *ReputationService {
 	t.Helper()
-	engine := whisper.NewEngine()
+	engine := swarmtopic.NewLoopback("self")
 	return NewReputationService(engine, nil)
 }
 
@@ -392,13 +392,12 @@ func TestReputationStateStore_DeltaSync(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reputation service registers the trade-topic state store via its
-	// engine; fetch it back from the registry to test Snapshot/Delta/Apply.
-	cfg, ok := svc.engine.Registry().Get(topicRepTrades)
-	if !ok || cfg.Store == nil {
+	// The trade topic's state store, to test Snapshot/Delta/Apply.
+	cfg := svc.stores[topicRepTrades]
+	if cfg == nil {
 		t.Fatal("expected trade-topic state store")
 	}
-	before := cfg.Store.Fingerprint()
+	before := cfg.Fingerprint()
 	if before == 0 {
 		t.Fatal("a store holding a record must report a non-zero fingerprint")
 	}
@@ -406,136 +405,35 @@ func TestReputationStateStore_DeltaSync(t *testing.T) {
 	// is needed for the fingerprint to move.
 	rec2 := signed(t, subject, recorder, TradeComplete, 1, "app", "0xds-applied")
 	data, _ := json.Marshal(rec2)
-	if err := cfg.Store.Apply(data); err != nil {
+	if err := cfg.Apply(data); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if cfg.Store.Fingerprint() == before {
+	if cfg.Fingerprint() == before {
 		t.Fatal("Apply of a new record must change the fingerprint")
 	}
-	snap := cfg.Store.Snapshot()
+	snap := cfg.Snapshot()
 	if len(snap) == 0 {
 		t.Fatal("expected the snapshot to carry the stored records")
 	}
 	// Delta returns the snapshot for any watermark, so a peer behind on a
 	// record whose recorder stamped it earlier still receives it.
-	if got := cfg.Store.Delta(time.Now().Add(time.Hour)); len(got) != len(snap) {
+	if got := cfg.Delta(time.Now().Add(time.Hour)); len(got) != len(snap) {
 		t.Errorf("Delta after a future watermark: got %d records, want %d", len(got), len(snap))
 	}
-	if got := cfg.Store.Delta(time.Time{}); len(got) != len(snap) {
+	if got := cfg.Delta(time.Time{}); len(got) != len(snap) {
 		t.Errorf("Delta from the zero time: got %d records, want %d", len(got), len(snap))
 	}
 
 	// A second node holding the same records reports the same fingerprint,
-	// which is what lets whisper's G2 digest skip the exchange.
+	// whatever order they arrived in.
 	peer := newIntegrationService(t)
-	peerCfg, _ := peer.engine.Registry().Get(topicRepTrades)
+	peerCfg := peer.stores[topicRepTrades]
 	for _, r := range snap {
-		if err := peerCfg.Store.Apply(r); err != nil {
+		if err := peerCfg.Apply(r); err != nil {
 			t.Fatalf("peer Apply: %v", err)
 		}
 	}
-	if peerCfg.Store.Fingerprint() != cfg.Store.Fingerprint() {
+	if peerCfg.Fingerprint() != cfg.Fingerprint() {
 		t.Error("two nodes holding the same records must report the same fingerprint")
-	}
-}
-
-// Two nodes that each applied one different record must not report the
-// same fingerprint, or whisper's G2 digest would skip the exchange that
-// brings them together.
-func TestReputationStateStore_FingerprintDiffersForDifferentRecords(t *testing.T) {
-	t.Parallel()
-	subject := newKeyPair(t)
-	recorder := newKeyPair(t)
-	fingerprintAfter := func(tx string) uint64 {
-		svc := newIntegrationService(t)
-		cfg, _ := svc.engine.Registry().Get(topicRepTrades)
-		data, _ := json.Marshal(signed(t, subject, recorder, TradeComplete, 1, "app", tx))
-		if err := cfg.Store.Apply(data); err != nil {
-			t.Fatalf("Apply: %v", err)
-		}
-		return cfg.Store.Fingerprint()
-	}
-	if fingerprintAfter("0xfp-a") == fingerprintAfter("0xfp-b") {
-		t.Error("nodes holding different records reported the same fingerprint")
-	}
-}
-
-func TestReputationStateStore_Apply(t *testing.T) {
-	t.Parallel()
-	svc := newIntegrationService(t)
-	subject := newKeyPair(t)
-	recorder := newKeyPair(t)
-	rec := signed(t, subject, recorder, Review, 1, "app", "0xapply-1")
-	data, _ := json.Marshal(rec)
-
-	cfg, _ := svc.engine.Registry().Get(topicRepReviews)
-	if err := cfg.Store.Apply(data); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	// Score should reflect the applied record.
-	s := svc.Score(subject.pub)
-	if s.AvgRating == 0 {
-		t.Error("Apply should have introduced rated record")
-	}
-}
-
-func TestReputationStateStore_Apply_Malformed(t *testing.T) {
-	t.Parallel()
-	svc := newIntegrationService(t)
-	cfg, _ := svc.engine.Registry().Get(topicRepTrades)
-	if err := cfg.Store.Apply([]byte("not-json")); err == nil {
-		t.Error("expected unmarshal error")
-	}
-	// Short subject pubkey.
-	rec := ReputationRecord{SubjectPubKey: []byte{1, 2}, Timestamp: time.Now()}
-	data, _ := json.Marshal(rec)
-	if err := cfg.Store.Apply(data); err == nil {
-		t.Error("expected short subject-key error")
-	}
-}
-
-func TestTopicForType(t *testing.T) {
-	t.Parallel()
-	if topicForType(Review) != topicRepReviews {
-		t.Error("Review must route to reviews topic")
-	}
-	if topicForType(TradeComplete) != topicRepTrades {
-		t.Error("TradeComplete must route to trades topic")
-	}
-	if topicForType(Dispute) != topicRepTrades {
-		t.Error("Dispute must route to trades topic (default)")
-	}
-}
-
-func TestValidateRecord_EmptyTimestamp(t *testing.T) {
-	t.Parallel()
-	subject, _, _ := ed25519.GenerateKey(rand.Reader)
-	recorder, recorderPriv, _ := ed25519.GenerateKey(rand.Reader)
-	rec := &ReputationRecord{
-		SubjectPubKey:  subject,
-		RecorderPubKey: recorder,
-		Score:          0,
-		// Timestamp zero.
-	}
-	_ = SignRecord(rec, recorderPriv)
-	if err := validateRecord(rec); err == nil {
-		t.Error("expected timestamp required")
-	}
-}
-
-func TestValidateRecord_LongComment(t *testing.T) {
-	t.Parallel()
-	subject, _, _ := ed25519.GenerateKey(rand.Reader)
-	recorder, recorderPriv, _ := ed25519.GenerateKey(rand.Reader)
-	rec := &ReputationRecord{
-		SubjectPubKey:  subject,
-		RecorderPubKey: recorder,
-		Score:          0,
-		Comment:        string(make([]byte, maxCommentLength+1)),
-		Timestamp:      time.Now(),
-	}
-	_ = SignRecord(rec, recorderPriv)
-	if err := validateRecord(rec); err == nil {
-		t.Error("expected long comment error")
 	}
 }

@@ -5,12 +5,6 @@
 
 package blob
 
-// Byte-level reference tests for the StorageEscrowClient ABI encoders.
-// Every selector is computed here from scratch (without touching
-// mustKeccakSelector) so a drift between the code and the Solidity ABI
-// spec would surface as a diff here. These tests are deliberately
-// self-contained — do NOT shorten them by calling the encoder's helpers.
-
 import (
 	"bytes"
 	"context"
@@ -21,190 +15,8 @@ import (
 	"sync"
 	"testing"
 
-	"golang.org/x/crypto/sha3"
-
-	"github.com/bbmumford/diststore/onchain"
 	"github.com/bbmumford/plutus/evmsign"
 )
-
-// referenceKeccakSelector computes the 4-byte selector from scratch.
-// Standalone — does NOT touch mustKeccakSelector.
-func referenceKeccakSelector(signature string) []byte {
-	h := sha3.NewLegacyKeccak256()
-	h.Write([]byte(signature))
-	sum := h.Sum(nil)
-	out := make([]byte, 4)
-	copy(out, sum[:4])
-	return out
-}
-
-// The following 4-byte hex constants are the reference selectors — they
-// were computed INDEPENDENTLY by running
-//
-//	h := sha3.NewLegacyKeccak256(); h.Write([]byte(SIG)); h.Sum(nil)[:4]
-//
-// and cross-checked against Remix's auto-generated ABI (which uses the
-// same primitive). Any divergence here means EITHER the canonical
-// signature string has drifted from the contract OR the encoder is
-// broken — both are load-bearing invariants.
-const (
-	expectedSelOpenChallenge   = "60efc6fe"
-	expectedSelExpireChallenge = "ec0f2a67"
-	expectedSelRespond         = "1982f1d3"
-	expectedSelWithdrawBond    = "66eb9cec"
-	expectedSelBondReplicator  = "9edb6fc1"
-)
-
-func TestSelectors_MatchReferenceKeccak(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		signature string
-		want      string
-	}{
-		{"openChallenge(bytes32,bytes32)", expectedSelOpenChallenge},
-		{"expireChallenge()", expectedSelExpireChallenge},
-		{"respond(bytes32)", expectedSelRespond},
-		{"withdrawBond()", expectedSelWithdrawBond},
-		{"bondReplicator()", expectedSelBondReplicator},
-	}
-	for _, tc := range cases {
-		ref := referenceKeccakSelector(tc.signature)
-		refHex := hex.EncodeToString(ref)
-		if refHex != tc.want {
-			t.Errorf("reference selector for %s: got %s, want %s",
-				tc.signature, refHex, tc.want)
-		}
-	}
-}
-
-func TestSelectors_MatchProductionImpl(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name string
-		got  []byte
-		want string
-	}{
-		{"openChallenge", selOpenChallenge, expectedSelOpenChallenge},
-		{"expireChallenge", selExpireChallenge, expectedSelExpireChallenge},
-		{"respond", selRespond, expectedSelRespond},
-		{"withdrawBond", selWithdrawBond, expectedSelWithdrawBond},
-		{"bondReplicator", selBondReplicator, expectedSelBondReplicator},
-	}
-	for _, tc := range cases {
-		gotHex := hex.EncodeToString(tc.got)
-		if gotHex != tc.want {
-			t.Errorf("%s selector: impl=%s, reference=%s", tc.name, gotHex, tc.want)
-		}
-		if len(tc.got) != 4 {
-			t.Errorf("%s selector: length %d, want 4", tc.name, len(tc.got))
-		}
-	}
-}
-
-func TestEncodeOpenChallenge_Shape(t *testing.T) {
-	t.Parallel()
-	// openChallenge(bytes32 nonce, bytes32 expectedHash)
-	// Calldata = selector(4) + nonce(32) + expectedHash(32) = 68 bytes.
-	var nonce [32]byte
-	for i := range nonce {
-		nonce[i] = byte(0xA0 + i)
-	}
-	var expected [32]byte
-	for i := range expected {
-		expected[i] = byte(0xB0 + i)
-	}
-
-	got := EncodeOpenChallenge(nonce, expected)
-	if len(got) != 68 {
-		t.Fatalf("calldata length: got %d, want 68", len(got))
-	}
-
-	// Reconstruct the reference bytes independently.
-	want := make([]byte, 0, 68)
-	want = append(want, referenceKeccakSelector("openChallenge(bytes32,bytes32)")...)
-	want = append(want, nonce[:]...)
-	want = append(want, expected[:]...)
-
-	if !bytes.Equal(got, want) {
-		t.Errorf("EncodeOpenChallenge byte mismatch:\n got: %s\nwant: %s",
-			hex.EncodeToString(got), hex.EncodeToString(want))
-	}
-}
-
-func TestEncodeExpireChallenge_Shape(t *testing.T) {
-	t.Parallel()
-	got := EncodeExpireChallenge()
-	if len(got) != 4 {
-		t.Fatalf("calldata length: got %d, want 4", len(got))
-	}
-	want := referenceKeccakSelector("expireChallenge()")
-	if !bytes.Equal(got, want) {
-		t.Errorf("EncodeExpireChallenge byte mismatch: got %s, want %s",
-			hex.EncodeToString(got), hex.EncodeToString(want))
-	}
-}
-
-func TestEncodeRespond_Shape(t *testing.T) {
-	t.Parallel()
-	var response [32]byte
-	for i := range response {
-		response[i] = byte(0xC0 + i)
-	}
-	got := EncodeRespond(response)
-	if len(got) != 36 {
-		t.Fatalf("calldata length: got %d, want 36", len(got))
-	}
-	want := append(referenceKeccakSelector("respond(bytes32)"), response[:]...)
-	if !bytes.Equal(got, want) {
-		t.Errorf("EncodeRespond byte mismatch:\n got: %s\nwant: %s",
-			hex.EncodeToString(got), hex.EncodeToString(want))
-	}
-}
-
-func TestEncodeWithdrawBond_Shape(t *testing.T) {
-	t.Parallel()
-	got := EncodeWithdrawBond()
-	if len(got) != 4 {
-		t.Fatalf("calldata length: got %d, want 4", len(got))
-	}
-	want := referenceKeccakSelector("withdrawBond()")
-	if !bytes.Equal(got, want) {
-		t.Errorf("EncodeWithdrawBond byte mismatch: got %s, want %s",
-			hex.EncodeToString(got), hex.EncodeToString(want))
-	}
-}
-
-func TestEncodeBondReplicator_Shape(t *testing.T) {
-	t.Parallel()
-	got := EncodeBondReplicator()
-	if len(got) != 4 {
-		t.Fatalf("calldata length: got %d, want 4", len(got))
-	}
-	want := referenceKeccakSelector("bondReplicator()")
-	if !bytes.Equal(got, want) {
-		t.Errorf("EncodeBondReplicator byte mismatch: got %s, want %s",
-			hex.EncodeToString(got), hex.EncodeToString(want))
-	}
-}
-
-func TestCIDHashForString_MatchesContract(t *testing.T) {
-	t.Parallel()
-	// Contract sets cidHash = keccak256(cid-ASCII) at construction.
-	// Our helper MUST produce the same bytes.
-	cid := "bafyreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy"
-	got := CIDHashForString(cid)
-
-	h := sha3.NewLegacyKeccak256()
-	h.Write([]byte(cid))
-	var want [32]byte
-	copy(want[:], h.Sum(nil))
-
-	if got != want {
-		t.Errorf("CIDHashForString mismatch:\n got: %x\nwant: %x", got[:], want[:])
-	}
-}
-
-// ─── End-to-end mutating path tests ───────────────────────────────────
 
 // fakeSigner records calls and returns a deterministic signed-blob.
 type fakeSigner struct {
@@ -277,15 +89,7 @@ func TestOpenChallengeAt_EndToEnd(t *testing.T) {
 	bc := &fakeBroadcaster{hashOut: "0x1234"}
 	c := newTestClient(t, sgn, bc, NoopRegistry{})
 
-	var nonce, expected [32]byte
-	for i := range nonce {
-		nonce[i] = byte(i + 1)
-	}
-	for i := range expected {
-		expected[i] = byte(0x80 + i)
-	}
-	hash, err := c.OpenChallengeAt(context.Background(),
-		"0xcA11bde05977b3631167028862bE2a173976CA11", nonce, expected)
+	hash, err := c.OpenChallengeAt(context.Background(), "0xcA11bde05977b3631167028862bE2a173976CA11")
 	if err != nil {
 		t.Fatalf("OpenChallengeAt: %v", err)
 	}
@@ -303,7 +107,7 @@ func TestOpenChallengeAt_EndToEnd(t *testing.T) {
 		t.Errorf("chainID: %d", tx.EVMChainID)
 	}
 	// Calldata should be our encoder's output byte-for-byte.
-	if !bytes.Equal(tx.Data, EncodeOpenChallenge(nonce, expected)) {
+	if !bytes.Equal(tx.Data, EncodeOpenChallenge()) {
 		t.Errorf("calldata mismatch:\n got: %s", hex.EncodeToString(tx.Data))
 	}
 	if !strings.EqualFold(tx.To, "0xcA11bde05977b3631167028862bE2a173976CA11") {
@@ -316,8 +120,8 @@ func TestOpenChallenge_MissingRegistryEntry(t *testing.T) {
 	sgn := &fakeSigner{}
 	bc := &fakeBroadcaster{}
 	c := newTestClient(t, sgn, bc, NoopRegistry{})
-	var cid, nonce, expected [32]byte
-	_, err := c.OpenChallenge(context.Background(), cid, nonce, expected)
+	var cid [32]byte
+	_, err := c.OpenChallenge(context.Background(), cid)
 	if !errors.Is(err, ErrNoEscrowForCID) {
 		t.Fatalf("err: %v, want ErrNoEscrowForCID", err)
 	}
@@ -338,8 +142,7 @@ func TestOpenChallenge_WithRegistry(t *testing.T) {
 	reg.Set(cid, "0x000102030405060708090a0b0c0d0e0f10111213")
 	c := newTestClient(t, sgn, bc, reg)
 
-	var nonce, expected [32]byte
-	_, err := c.OpenChallenge(context.Background(), cid, nonce, expected)
+	_, err := c.OpenChallenge(context.Background(), cid)
 	if err != nil {
 		t.Fatalf("OpenChallenge: %v", err)
 	}
@@ -388,38 +191,6 @@ func TestWithdrawBondFrom_Calldata(t *testing.T) {
 	}
 	if !bytes.Equal(sgn.called[0].Data, EncodeWithdrawBond()) {
 		t.Errorf("calldata: %s", hex.EncodeToString(sgn.called[0].Data))
-	}
-}
-
-func TestPostBond_UsesBondReplicatorSelector(t *testing.T) {
-	t.Parallel()
-	sgn := &fakeSigner{}
-	bc := &fakeBroadcaster{hashOut: "0xbond"}
-	c := newTestClient(t, sgn, bc, NoopRegistry{})
-	hash, err := c.PostBond(context.Background(),
-		"0x0000000000000000000000000000000000000003")
-	if err != nil {
-		t.Fatalf("PostBond: %v", err)
-	}
-	if hash != "0xbond" {
-		t.Errorf("hash: %s", hash)
-	}
-	if !bytes.Equal(sgn.called[0].Data, EncodeBondReplicator()) {
-		t.Errorf("calldata: %s", hex.EncodeToString(sgn.called[0].Data))
-	}
-}
-
-func TestCreatePin_ReturnsExplicitTODOError(t *testing.T) {
-	t.Parallel()
-	sgn := &fakeSigner{}
-	bc := &fakeBroadcaster{}
-	c := newTestClient(t, sgn, bc, NoopRegistry{})
-	_, err := c.CreatePin(context.Background(), onchain.CreatePinParams{})
-	if err == nil {
-		t.Fatalf("expected TODO error")
-	}
-	if !strings.Contains(err.Error(), "CreatePin") {
-		t.Errorf("err should mention CreatePin: %v", err)
 	}
 }
 

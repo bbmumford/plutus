@@ -11,14 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/plutus/internal/swarmtopic"
 )
 
 // State sync admits a profile only under the rule gossip applies: a profile
 // whose signature does not verify, or whose fee is above the ceiling, is
 // refused by Apply as OnBroadcast drops it.
 func TestStateApplyRefusesWhatGossipRefuses(t *testing.T) {
-	reg := NewArbitratorRegistry(whisper.NewEngine(), nil)
+	reg := NewArbitratorRegistry(swarmtopic.NewLoopback("self"), nil)
 	store := &arbitratorStateStore{registry: reg}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

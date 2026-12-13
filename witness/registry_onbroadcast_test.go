@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/plutus/internal/swarmtopic"
 )
 
 // TestOnBroadcast_RejectsForgedPayoutAddressChange checks that a peer which
@@ -25,7 +25,7 @@ import (
 func TestOnBroadcast_RejectsForgedPayoutAddressChange(t *testing.T) {
 	t.Parallel()
 
-	engine := whisper.NewEngine()
+	engine := swarmtopic.NewLoopback("self")
 	reg := NewWitnessRegistry(engine, nil)
 
 	// Seed a signed honest registration.
@@ -82,15 +82,14 @@ func TestOnBroadcast_RejectsForgedPayoutAddressChange(t *testing.T) {
 	}
 }
 
-// TestOnBroadcast_AcceptsUnsignedReputationUpdate verifies the CRDT path:
-// UpdateReputation re-gossips the record with a mutated Reputation/
-// RegisteredAt and a stale signature. OnBroadcast MUST still accept it so
-// reputation converges across peers — the sig-verify gate only fires when
-// the PayoutAddresses map actually changes.
-func TestOnBroadcast_AcceptsUnsignedReputationUpdate(t *testing.T) {
+// TestOnBroadcast_RefusesAnUnsignedReputationUpdate: a record with a mutated
+// Reputation/RegisteredAt and a stale signature carries no claim its witness
+// made, so OnBroadcast refuses it like any record whose signature fails, and
+// the held entry keeps its reputation.
+func TestOnBroadcast_RefusesAnUnsignedReputationUpdate(t *testing.T) {
 	t.Parallel()
 
-	engine := whisper.NewEngine()
+	engine := swarmtopic.NewLoopback("self")
 	reg := NewWitnessRegistry(engine, nil)
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -115,7 +114,7 @@ func TestOnBroadcast_AcceptsUnsignedReputationUpdate(t *testing.T) {
 	}
 
 	// Bump reputation on the original record, keep the same PayoutAddresses,
-	// do NOT re-sign. This mimics UpdateReputation's gossip frame.
+	// do NOT re-sign.
 	bumped := witnessRegistrationWire{
 		PubKey:       []byte(honest.PubKey),
 		ChainIDs:     honest.ChainIDs,
@@ -137,8 +136,8 @@ func TestOnBroadcast_AcceptsUnsignedReputationUpdate(t *testing.T) {
 	if got == nil {
 		t.Fatalf("entry disappeared")
 	}
-	if got.Reputation != 0.9 {
-		t.Errorf("Reputation=%v, want 0.9 (reputation-only CRDT update must be accepted)", got.Reputation)
+	if got.Reputation != 0.5 {
+		t.Errorf("Reputation=%v, want 0.5 (an update whose signature fails must be refused)", got.Reputation)
 	}
 	if got.PayoutAddresses["ethereum"] != "0xHONEST" {
 		t.Errorf("PayoutAddresses hijacked: %q", got.PayoutAddresses["ethereum"])
@@ -152,7 +151,7 @@ func TestOnBroadcast_AcceptsUnsignedReputationUpdate(t *testing.T) {
 func TestOnBroadcast_RejectsUnsignedFirstContact(t *testing.T) {
 	t.Parallel()
 
-	engine := whisper.NewEngine()
+	engine := swarmtopic.NewLoopback("self")
 	reg := NewWitnessRegistry(engine, nil)
 
 	pub, _, err := ed25519.GenerateKey(rand.Reader)

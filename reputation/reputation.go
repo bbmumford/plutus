@@ -10,15 +10,16 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/bbmumford/plutus/canonical"
 	"github.com/bbmumford/plutus/internal/gossipstate"
+	"github.com/bbmumford/plutus/internal/swarmtopic"
 
 	"github.com/bbmumford/ledger/cache"
-	"github.com/bbmumford/whisper"
 )
 
 // topicRepTrades and topicRepReviews are resolved at init time from the
@@ -62,7 +63,7 @@ func (t RepType) String() string {
 }
 
 // ReputationRecord represents a single reputation event. Records are signed
-// by the recorder and gossiped via Whisper StatefulMerge topics.
+// by the recorder and gossiped on the swarm node, one keyed slot per record.
 type ReputationRecord struct {
 	SubjectPubKey  []byte    `json:"subjectPubKey"`  // the party being reviewed
 	RecorderPubKey []byte    `json:"recorderPubKey"` // the party recording the reputation
@@ -134,42 +135,42 @@ type ReputationScore struct {
 }
 
 // ReputationService tracks and computes reputation scores across the mesh.
-// Records are gossiped via Whisper StatefulMerge and stored locally.
+// Records are gossiped on the swarm node and stored locally.
 type ReputationService struct {
-	engine *whisper.Engine
+	node   swarmtopic.Node
+	subs   swarmtopic.Subscriptions
+	stores map[string]*reputationStateStore // topic -> its store
 	cache  *cache.DirectoryCache
 
 	mu      sync.RWMutex
 	records map[string][]*ReputationRecord // hex(subjectPubKey) -> records
 }
 
-// NewReputationService creates a service wired to Whisper for gossip.
-func NewReputationService(engine *whisper.Engine, c *cache.DirectoryCache) *ReputationService {
+// NewReputationService creates a service on the host's swarm node for gossip.
+// A nil node keeps the service local.
+func NewReputationService(node swarmtopic.Node, c *cache.DirectoryCache) *ReputationService {
 	s := &ReputationService{
-		engine:  engine,
+		node:    node,
 		cache:   c,
 		records: make(map[string][]*ReputationRecord),
 	}
 
-	// Register both StatefulMerge topics before subscribing so that
-	// delta-sync and Apply work correctly for reputation records.
-	tradeStore := &reputationStateStore{service: s, topic: topicRepTrades}
-	reviewStore := &reputationStateStore{service: s, topic: topicRepReviews}
-
-	// whisper refuses these configs only when the topic name is already
-	// registered on the engine, so the errors are not kept.
-	_ = engine.RegisterTopic(topicRepTrades, whisper.TopicConfig{
-		Mode:  whisper.StatefulMerge,
-		Store: tradeStore,
-	})
-	_ = engine.RegisterTopic(topicRepReviews, whisper.TopicConfig{
-		Mode:  whisper.StatefulMerge,
-		Store: reviewStore,
-	})
-
-	engine.Subscribe(topicRepTrades, s)
-	engine.Subscribe(topicRepReviews, s)
+	s.stores = map[string]*reputationStateStore{
+		topicRepTrades:  {service: s, topic: topicRepTrades},
+		topicRepReviews: {service: s, topic: topicRepReviews},
+	}
+	// A fresh Subscriptions is open, so the only refusal is the node's own,
+	// and a service that hears nothing still works locally.
+	_ = s.subs.Subscribe(node, topicRepTrades, s)
+	_ = s.subs.Subscribe(node, topicRepReviews, s)
 	return s
+}
+
+// Close releases the service's subscriptions on the host's node, which
+// outlives the service: after Close no record reaches it from the node. It is
+// safe to call more than once.
+func (s *ReputationService) Close() {
+	s.subs.Close()
 }
 
 // Record submits a new reputation record. The record must be signed and valid.
@@ -191,11 +192,15 @@ func (s *ReputationService) Record(rec ReputationRecord) error {
 	}
 
 	topic := topicForType(rec.Type)
-	cfg, ok := s.engine.Registry().Get(topic)
-	if ok && cfg.Store != nil {
-		if err := cfg.Store.Apply(payload); err != nil {
+	if store := s.stores[topic]; store != nil {
+		if err := store.Apply(payload); err != nil {
 			return fmt.Errorf("reputation: apply to state store: %w", err)
 		}
+	}
+	// Each record has its own slot (its signed digest), so one recorder's
+	// records on a subject never replace each other.
+	if err := swarmtopic.Publish(s.node, topic, hex.EncodeToString(recordDigest(&rec)), payload); err != nil && !errors.Is(err, swarmtopic.ErrNoNode) {
+		return fmt.Errorf("reputation: publish record: %w", err)
 	}
 
 	return nil
@@ -296,7 +301,7 @@ func (s *ReputationService) History(pubkey []byte, limit int) []ReputationRecord
 	return result
 }
 
-// OnBroadcast implements whisper.Subscriber. It receives gossiped reputation
+// OnBroadcast implements swarmtopic.Receiver. It receives gossiped reputation
 // records and merges them into the local store.
 func (s *ReputationService) OnBroadcast(topic string, from string, payload []byte) {
 	if topic != topicRepTrades && topic != topicRepReviews {
@@ -369,7 +374,7 @@ func validateRecord(rec *ReputationRecord) error {
 	return nil
 }
 
-// topicForType returns the Whisper topic for a given reputation type.
+// topicForType returns the swarm topic for a given reputation type.
 func topicForType(t RepType) string {
 	switch t {
 	case Review:
@@ -379,15 +384,15 @@ func topicForType(t RepType) string {
 	}
 }
 
-// reputationStateStore implements whisper.StateStore for a reputation
-// StatefulMerge topic. It wraps the in-memory service records for
-// delta-sync and merge-on-apply.
+// reputationStateStore is one reputation topic's persistence path and
+// record-set view. It wraps the in-memory service records for
+// merge-on-apply.
 type reputationStateStore struct {
 	service *ReputationService
 	topic   string
 }
 
-// Fingerprint summarises this topic's records for whisper's G2 digest.
+// Fingerprint summarises this topic's records (gossipstate.Fingerprint).
 func (s *reputationStateStore) Fingerprint() uint64 {
 	return gossipstate.Fingerprint(s.Snapshot())
 }
