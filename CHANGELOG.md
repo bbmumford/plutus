@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.4.0](https://github.com/bbmumford/plutus/compare/v0.3.0...v0.4.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* a storage escrow commits its file's Merkle root and size and a challenge names no hash: it asks for a leaf picked by the hash of a later block and is answered with that leaf and its path (StorageChallenge, ContentProof); a node with no chain RPC reads its chain through two broadcast witnesses that must agree (a read fixed at a block byte for byte, the gas price the lower of their answers under the operator's ceiling), signs with the wallet's own nonce counter and sends through the witness relay; the marketplace services publish on the host's swarm node instead of whisper
+
+### Features
+
+* a storage escrow commits its file's Merkle root and size and a challenge names no hash: it asks for a leaf picked by the hash of a later block and is answered with that leaf and its path (StorageChallenge, ContentProof); a node with no chain RPC reads its chain through two broadcast witnesses that must agree (a read fixed at a block byte for byte, the gas price the lower of their answers under the operator's ceiling), signs with the wallet's own nonce counter and sends through the witness relay; the marketplace services publish on the host's swarm node instead of whisper ([46a9497](https://github.com/bbmumford/plutus/commit/46a949740d6d5720c736e7178e0f919aa640089d))
+
+
+### Bug Fixes
+
+* plutus requires diststore v0.5.0, ledger v0.2.0, swarm v0.6.1 and golang.org/x/net v0.64.0, so it builds without a workspace ([3f9f163](https://github.com/bbmumford/plutus/commit/3f9f163caa13bdd7af8e398ebb2bfb5f70e8528d))
+
 ## [0.3.0](https://github.com/bbmumford/plutus/compare/v0.2.0...v0.3.0) (2026-12-03)
 
 
